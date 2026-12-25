@@ -1,12 +1,12 @@
-# Escarabajo v2.5
+# Escarabajo 3.1
 
-CLI de análisis estático y flujo de trabajo asistido por IA para proyectos JavaScript/TypeScript. Mapea arquitectura, cruza contratos Frontend ↔ Backend, empaqueta contexto numerado en un solo archivo y aplica parches quirúrgicos sin dañar el resto del repositorio.
+CLI de análisis estático para entender arquitectura, revisar riesgos y preparar contexto de código para asistentes de IA. No ejecuta el código analizado y bloquea archivos `.env` reales.
 
-## Requisitos e instalación
+## Requisitos
 
-- Node.js 18+ y npm.
-- Git (opcional, usado para commit hash y `escarabajo diff`).
-- Conexión a Internet solo si deseas renderizar PNG vía Kroki (`--no-img` funciona 100% offline).
+- Node.js 22.18 o superior.
+- npm.
+- Internet solo para generar PNG con Kroki; `mapa --no-img` funciona sin esa conexión.
 
 ```bash
 npm install
@@ -14,28 +14,89 @@ npm link
 escarabajo --help
 ```
 
+Sin argumentos se abre un menú guiado.
+
 ## Comandos
 
-| Comando | Qué hace |
+| Comando | Resultado |
 | --- | --- |
-| `escarabajo mapa [--no-img]` | Genera `map/` con diagramas, visor HTML, arquitectura y contratos. |
-| `escarabajo pack <rutas...> [-o archivo] [--no-deps]` | Empaqueta archivos, carpetas o rangos en Markdown numerado, con callers, tipos importados y conteo de tokens. |
-| `escarabajo diff [-o archivo] [--staged]` | Genera `map/DIFF_ia.md` con estado Git, diff, archivos nuevos y callers afectados. |
-| `escarabajo cirugia <archivo> [simbolo\|inicio-fin]` | Lista símbolos y líneas, o extrae un símbolo/rango con contexto a `map/CIRUGIA_*.md`. |
-| `escarabajo aplicar <parche.json> [--dry-run]` | Aplica cambios JSON solo cuando cada bloque o ancla coincide exactamente una vez. |
-| `escarabajo impacto <archivo>` | Genera un informe de imports, callers y código completo. |
-| `escarabajo audit` | Detecta imports rotos, secretos, rutas huérfanas, variables de entorno faltantes, `catch` vacíos y funciones largas. |
-| `escarabajo arbol` | Imprime el árbol de archivos del proyecto. |
+| `escarabajo mapa [--no-img]` | Diagramas Mermaid, `map/visor.html`, arquitectura y contratos. |
+| `escarabajo pack <rutas...>` | Paquete numerado con callers y contratos importados. |
+| `escarabajo briefing "<tarea>" [-m tokens]` | Archivos relacionados y callers en código completo; resto del proyecto en esqueleto. |
+| `escarabajo diff [--staged]` | Resumen de cambios Git. |
+| `escarabajo cirugia <archivo> [símbolo\|inicio-fin]` | Lista símbolos o extrae un fragmento con contexto. |
+| `escarabajo aplicar <parche.json>` | Valida y aplica un parche JSON; admite `--dry-run` y `--verify "<cmd>"`. |
+| `escarabajo impacto <archivo>` | Informe de imports, callers, efectos y código fuente. |
+| `escarabajo explicar <archivo>` | Radiografía del archivo en español, incluyendo complejidad y riesgos. |
+| `escarabajo audit` | Imports rotos, secretos, ciclos y alertas de calidad. |
+| `escarabajo doctor [--json]` | Puntaje de salud de 0 a 100. |
+| `escarabajo seguridad [--json]` | Auditoría SAST de SQL, XSS, ejecución dinámica, CORS, secretos, cookies y rutas. |
+| `escarabajo limpiar [--json]` | Reporte de módulos huérfanos, exports sin uso, funciones grandes y cuerpos duplicados; nunca borra archivos. |
+| `escarabajo arbol` | Árbol de archivos del proyecto. |
+| `escarabajo vigia` | Centinela de cambios con revisión agrupada a 400 ms. |
 
-### Ejemplos
+### Empaquetar contexto
 
 ```bash
-escarabajo pack bin/escarabajo.js src/scanner.js:1-60
-escarabajo diff
-escarabajo cirugia src/analyzer.js
-escarabajo cirugia src/analyzer.js analyzeProject
-escarabajo aplicar parches/ajuste.json --dry-run
-escarabajo aplicar parches/ajuste.json
+escarabajo pack src/analyzer.js src/packer.js:1-80 --max-tokens 8000
+escarabajo pack src --skeleton --prompt
+escarabajo briefing "agregar autenticación al endpoint de usuarios" -m 6000
 ```
 
-Los parches contienen un objeto `{ "file", "find", "replace" }` o una lista `changes` con objetos `{ "file", "mode": "insert_after"|"insert_before", "anchor", "content" }`.
+`--max-tokens` usa el tokenizador instalado. `--skeleton` conserva imports, contratos y firmas, y `--prompt` agrega instrucciones para obtener solo un parche JSON compatible con `aplicar`.
+
+### Aplicar parches con validación
+
+Un parche puede reemplazar un bloque exacto:
+
+```json
+{
+  "description": "Ajustar el texto",
+  "file": "src/mensaje.js",
+  "find": "const mensaje = 'Hola';",
+  "replace": "const mensaje = 'Buen día';"
+}
+```
+
+O insertar contenido alrededor de un ancla:
+
+```json
+{
+  "changes": [
+    {
+      "file": "src/mensaje.js",
+      "mode": "insert_after",
+      "anchor": "const mensaje = 'Hola';",
+      "content": "\nconsole.log(mensaje);"
+    }
+  ]
+}
+```
+
+Antes de escribir, Escarabajo valida el esquema JSON, comprueba que cada ancla sea única y verifica la sintaxis JavaScript/TypeScript. `--verify "npm test"` revierte todos los archivos modificados si el comando falla.
+
+```bash
+escarabajo aplicar cambio.json --dry-run
+escarabajo aplicar cambio.json --verify "npm test"
+```
+
+### Salud y vigilancia
+
+```bash
+escarabajo doctor
+escarabajo doctor --json
+escarabajo seguridad
+escarabajo seguridad --json
+escarabajo limpiar
+escarabajo limpiar --json
+escarabajo vigia
+```
+
+El Doctor resume salud, hallazgos SAST y deuda técnica. El informe JSON está pensado para integraciones automatizadas. `limpiar` es de solo lectura: presenta rangos exactos y sugerencias, pero nunca elimina código. El Centinela informa imports rotos, ciclos, secretos, funciones largas y complejidad alta al detectar cambios.
+
+## Desarrollo
+
+```bash
+npm test
+node bin/escarabajo.js audit
+```

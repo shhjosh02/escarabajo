@@ -1,7 +1,10 @@
+// === BLOQUE 1: Limpieza de etiquetas y nodos ===
+// Convierte nombres de archivo a identificadores válidos para Mermaid.
 function safeId(str) {
   return `n_${String(str).replace(/[^a-zA-Z0-9_]/g, "_")}`;
 }
 
+// Limpia texto de usuario para que no rompa etiquetas Mermaid.
 function cleanText(str) {
   return String(str ?? "")
     .normalize("NFD")
@@ -11,38 +14,34 @@ function cleanText(str) {
     .trim();
 }
 
+// Produce nombres seguros para columnas y entidades SQL.
 function cleanIdentifier(str) {
   const identifier = cleanText(str).replace(/[^a-zA-Z0-9_]/g, "_");
   return /^[a-zA-Z_]/.test(identifier) ? identifier : `_${identifier || "item"}`;
 }
 
-export function buildFlowDiagram(analysis) {
-  const lines = ["flowchart LR"];
+// Agrupa archivos por carpeta y permite omitir scripts auxiliares.
+function groupByDirectory(codeFiles, skipScripts = false) {
   const byDir = new Map();
-
-  for (const info of analysis.codeFiles.values()) {
-    if (info.relPath.startsWith("scripts/")) continue; // mantiene limpio el flujo principal
+  for (const info of codeFiles.values()) {
+    if (skipScripts && info.relPath.startsWith("scripts/")) continue;
     if (!byDir.has(info.dir)) byDir.set(info.dir, []);
     byDir.get(info.dir).push(info);
   }
+  return byDir;
+}
 
-  for (const [dir, list] of byDir) {
-    lines.push(`  subgraph ${safeId("dir_" + dir)} ["${cleanText(dir)}"]`);
-    for (const f of list) {
-      const topFns = (f.exports.length ? f.exports : f.functions.map((fn) => fn.name))
-        .slice(0, 3)
-        .map((x) => cleanText(x.split("(")[0]))
-        .join(", ");
-      const label = [
-        cleanText(f.relPath.split("/").pop()),
-        cleanText(f.role),
-        topFns ? `fn: ${topFns}` : ""
-      ].filter(Boolean).join("<br/>");
-      lines.push(`    ${safeId(f.relPath)}["${label}"]`);
-    }
-    lines.push("  end");
-  }
+// Crea una etiqueta de nodo con el nombre, rol y exports más visibles.
+function flowNode(info) {
+  const functions = (info.exports.length ? info.exports : info.functions.map((fn) => fn.name))
+    .slice(0, 3).map((name) => cleanText(name.split("(")[0])).join(", ");
+  const label = [cleanText(info.relPath.split("/").pop()), cleanText(info.role), functions ? `fn: ${functions}` : ""]
+    .filter(Boolean).join("<br/>");
+  return `    ${safeId(info.relPath)}["${label}"]`;
+}
 
+// Agrega flechas para imports internos del proyecto.
+function appendFlowEdges(lines, analysis) {
   for (const info of analysis.codeFiles.values()) {
     if (info.relPath.startsWith("scripts/")) continue;
     for (const imp of info.imports) {
@@ -52,9 +51,21 @@ export function buildFlowDiagram(analysis) {
     }
   }
 
+}
+
+// Convierte el grafo de imports en un diagrama Mermaid de izquierda a derecha.
+export function buildFlowDiagram(analysis) {
+  const lines = ["flowchart LR"];
+  for (const [dir, files] of groupByDirectory(analysis.codeFiles, true)) {
+    lines.push(`  subgraph ${safeId(`dir_${dir}`)} ["${cleanText(dir)}"]`);
+    lines.push(...files.map(flowNode), "  end");
+  }
+  appendFlowEdges(lines, analysis);
   return lines.join("\n");
 }
 
+// === BLOQUE 2: Diagramas de arquitectura ===
+// Resume carpetas, endpoints y exports como un mapa mental Mermaid.
 export function buildMindmapDiagram(analysis) {
   const lines = ["mindmap", `  root((${cleanText(analysis.scan.projectName)}))`];
   const byDir = new Map();
@@ -89,6 +100,7 @@ export function buildMindmapDiagram(analysis) {
   return lines.join("\n");
 }
 
+// Dibuja tablas, columnas y relaciones encontradas en archivos SQL.
 export function buildErDiagram(analysis) {
   if (!analysis.tables.length) return null;
   const lines = ["erDiagram"];
@@ -115,61 +127,58 @@ export function buildErDiagram(analysis) {
   return lines.join("\n");
 }
 
-export function buildModuleDiagrams(analysis) {
-  const byDir = new Map();
-  for (const info of analysis.codeFiles.values()) {
-    if (!byDir.has(info.dir)) byDir.set(info.dir, []);
-    byDir.get(info.dir).push(info);
-  }
-
-  const modules = [];
-  for (const [dir, files] of byDir) {
-    const slug = dir.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_|_$/g, "") || "raiz";
-    const lines = ["flowchart TD"];
-    const localSet = new Set(files.map((f) => f.relPath));
-
-    lines.push(`  subgraph modulo ["Módulo: ${cleanText(dir)}"]`);
-    for (const f of files) {
-      const fns = f.functions.slice(0, 6).map((fn) => cleanText(fn.name)).join("<br/>");
-      const routes = f.routes.slice(0, 4).map((r) => cleanText(r)).join("<br/>");
-      const parts = [
-        `${cleanText(f.relPath.split("/").pop())} (${f.lines}L)`,
-        routes ? `Rutas: ${routes}` : "",
-        fns ? `Funciones: ${fns}` : ""
-      ].filter(Boolean);
-      lines.push(`    ${safeId(f.relPath)}["${parts.join("<br/>")}"]`);
-    }
-    lines.push("  end");
-
-    const externalNodes = new Set();
-    for (const f of files) {
-      // Salientes
-      for (const imp of f.imports) {
-        if (!analysis.codeFiles.has(imp.to)) continue;
-        if (!localSet.has(imp.to) && !externalNodes.has(imp.to)) {
-          externalNodes.add(imp.to);
-          lines.push(`  ${safeId(imp.to)}(["Dep: ${cleanText(imp.to)}"])`);
-        }
-        lines.push(`  ${safeId(f.relPath)} --> ${safeId(imp.to)}`);
-      }
-      // Entrantes (quién llama a este módulo)
-      const callers = analysis.reverseDeps.get(f.relPath) || [];
-      for (const c of callers) {
-        if (!localSet.has(c.from) && !externalNodes.has(c.from)) {
-          externalNodes.add(c.from);
-          lines.push(`  ${safeId(c.from)}(["Caller: ${cleanText(c.from)}"])`);
-        }
-        if (!localSet.has(c.from)) {
-          lines.push(`  ${safeId(c.from)} -.-> ${safeId(f.relPath)}`);
-        }
-      }
-    }
-
-    modules.push({ dir, slug, code: lines.join("\n") });
-  }
-  return modules;
+// Devuelve el nodo de módulo con funciones y rutas resumidas.
+function moduleNode(info) {
+  const functions = info.functions.slice(0, 6).map((fn) => cleanText(fn.name)).join("<br/>");
+  const routes = info.routes.slice(0, 4).map(cleanText).join("<br/>");
+  const labels = [`${cleanText(info.relPath.split("/").pop())} (${info.lines}L)`,
+    routes ? `Rutas: ${routes}` : "", functions ? `Funciones: ${functions}` : ""].filter(Boolean);
+  return `    ${safeId(info.relPath)}["${labels.join("<br/>")}"]`;
 }
 
+// Agrega una dependencia externa al módulo evitando dibujarla dos veces.
+function addExternalEdge(lines, known, local, from, to, kind) {
+  if (local.has(to)) {
+    lines.push(`  ${safeId(from)} ${kind} ${safeId(to)}`);
+    return;
+  }
+  if (!known.has(to)) {
+    known.add(to);
+    lines.push(`  ${safeId(to)}(["${kind === "-->" ? "Dep" : "Caller"}: ${cleanText(to)}"])`);
+  }
+  lines.push(kind === "-->" ? `  ${safeId(from)} --> ${safeId(to)}` : `  ${safeId(to)} -.-> ${safeId(from)}`);
+}
+
+// Une imports salientes y callers entrantes del grupo con sus módulos vecinos.
+function appendModuleEdges(lines, files, analysis, local) {
+  const known = new Set();
+  for (const info of files) {
+    for (const item of info.imports) {
+      if (analysis.codeFiles.has(item.to)) addExternalEdge(lines, known, local, info.relPath, item.to, "-->");
+    }
+    for (const caller of analysis.reverseDeps.get(info.relPath) ?? []) {
+      if (!local.has(caller.from)) addExternalEdge(lines, known, local, info.relPath, caller.from, "-.->");
+    }
+  }
+}
+
+// Dibuja un subgrafo Mermaid independiente para una carpeta.
+function createModuleDiagram(dir, files, analysis) {
+  const slug = dir.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_|_$/g, "") || "raiz";
+  const lines = ["flowchart TD", `  subgraph modulo ["Módulo: ${cleanText(dir)}"]`];
+  lines.push(...files.map(moduleNode), "  end");
+  appendModuleEdges(lines, files, analysis, new Set(files.map((file) => file.relPath)));
+  return { dir, slug, code: lines.join("\n") };
+}
+
+// Crea diagramas modulares a partir de las carpetas del proyecto.
+export function buildModuleDiagrams(analysis) {
+  return [...groupByDirectory(analysis.codeFiles).entries()]
+    .map(([dir, files]) => createModuleDiagram(dir, files, analysis));
+}
+
+// === BLOQUE 3: Render y visor HTML interactivo ===
+// Envía Mermaid a Kroki y devuelve los bytes de imagen o informa el fallo.
 export async function renderDiagramImage(mermaidCode, format = "png") {
   const response = await fetch(`https://kroki.io/mermaid/${format}`, {
     method: "POST",
@@ -183,83 +192,71 @@ export async function renderDiagramImage(mermaidCode, format = "png") {
   return Buffer.from(await response.arrayBuffer());
 }
 
-export function buildHtmlViewer(projectName, diagrams, metadata) {
-  const safeJson = JSON.stringify(diagrams).replace(/<\/script>/gi, "<\\/script>");
-  return `<!DOCTYPE html>
-<html lang="es">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="generated-at" content="${metadata.generatedAt}" />
-  <meta name="git-commit" content="${metadata.commitHash || "No disponible"}" />
-  <title>Escarabajo Map — ${cleanText(projectName)}</title>
-  <script type="module">
-    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
-    mermaid.initialize({ startOnLoad: false, theme: "dark", securityLevel: "loose" });
+// Prepara datos seguros para insertar en el script del visor.
+function viewerData(value) {
+  return JSON.stringify(value).replace(/<\/script>/gi, "<\\/script>");
+}
 
-    const diagrams = ${safeJson};
+// Muestra el detalle del archivo seleccionado usando texto, no HTML del proyecto.
+function viewerScript(diagrams, files) {
+  return `<script type="module">
+    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+    mermaid.initialize({ startOnLoad: false, theme: "dark" });
+    const diagrams = ${viewerData(diagrams)};
+    const files = ${viewerData(files.map((file) => ({ ...file, nodeId: safeId(file.relPath) })))};
     const nav = document.getElementById("nav");
     const canvas = document.getElementById("canvas");
-    const titleEl = document.getElementById("title");
+    const details = document.getElementById("details");
     let scale = 1;
-
-    async function show(item, btn) {
-      document.querySelectorAll("#nav button").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      titleEl.textContent = item.title;
-      scale = 1;
-      canvas.style.transform = "scale(1)";
+    function showFile(file) {
+      details.textContent = \`\${file.relPath}\\nRol: \${file.role}\\nSalud: \${file.health}\\nComplejidad máxima: \${Math.max(0, ...file.functions.map((fn) => fn.complexity))}\\nCallers: \${file.callers.map((caller) => caller.from).join(", ") || "ninguno"}\`;
+    }
+    async function showDiagram(item, button) {
+      document.querySelectorAll("#nav button").forEach((entry) => entry.classList.remove("active"));
+      button.classList.add("active");
       try {
-        const { svg } = await mermaid.render("g_" + Date.now(), item.code);
-        canvas.innerHTML = svg;
-      } catch (e) {
-        canvas.innerHTML = "<pre style='color:#f87171'>" + e.message + "\\n\\n" + item.code + "</pre>";
+        const result = await mermaid.render("graph_" + Date.now(), item.code);
+        const parsed = new DOMParser().parseFromString(result.svg, "image/svg+xml");
+        canvas.replaceChildren(parsed.documentElement);
+        canvas.querySelectorAll("g.node").forEach((node) => {
+          const file = files.find((entry) => node.id.includes(entry.nodeId));
+          if (file) { node.style.cursor = "pointer"; node.onclick = () => showFile(file); }
+        });
+      } catch (error) {
+        canvas.replaceChildren(Object.assign(document.createElement("pre"), { textContent: error.message + "\\n\\n" + item.code }));
       }
     }
-
-    diagrams.forEach((item, i) => {
-      const btn = document.createElement("button");
-      btn.textContent = item.title;
-      btn.onclick = () => show(item, btn);
-      nav.appendChild(btn);
-      if (i === 0) show(item, btn);
+    diagrams.forEach((item, index) => {
+      const button = document.createElement("button");
+      button.textContent = item.title;
+      button.onclick = () => showDiagram(item, button);
+      nav.appendChild(button);
+      if (index === 0) showDiagram(item, button);
     });
-
     document.getElementById("zoomIn").onclick = () => { scale += 0.2; canvas.style.transform = \`scale(\${scale})\`; };
     document.getElementById("zoomOut").onclick = () => { scale = Math.max(0.4, scale - 0.2); canvas.style.transform = \`scale(\${scale})\`; };
     document.getElementById("reset").onclick = () => { scale = 1; canvas.style.transform = "scale(1)"; };
-  </script>
-  <style>
-    body { margin: 0; font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; display: flex; height: 100vh; }
-    aside { width: 270px; background: #1e293b; padding: 16px; overflow-y: auto; border-right: 1px solid #334155; }
-    aside h2 { margin: 0 0 12px; font-size: 16px; color: #f97316; }
-    #nav button { display: block; width: 100%; text-align: left; padding: 9px 12px; margin-bottom: 6px; border: 0; border-radius: 8px; background: transparent; color: #cbd5e1; cursor: pointer; }
-    #nav button:hover, #nav button.active { background: #f97316; color: #0f172a; font-weight: 600; }
-    main { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
-    header { display: flex; justify-content: space-between; align-items: center; padding: 12px 20px; background: #1e293b; border-bottom: 1px solid #334155; }
-    .controls button { background: #334155; color: #fff; border: 0; padding: 6px 12px; border-radius: 6px; margin-left: 6px; cursor: pointer; }
-    #stage { flex: 1; overflow: auto; padding: 24px; }
-    #canvas { transform-origin: top left; transition: transform 0.15s ease; }
-  </style>
-</head>
-<body>
-  <aside>
-    <h2>🪲 Escarabajo Map</h2>
-    <div id="nav"></div>
-  </aside>
-  <main>
-    <header>
-      <div>
-        <strong id="title">Cargando...</strong>
-        <small>Generado: ${metadata.generatedAt} | Commit: ${metadata.commitHash || "No disponible"}</small>
-      </div>
-      <div class="controls">
-        <button id="zoomOut">- Zoom</button>
-        <button id="reset">100%</button>
-        <button id="zoomIn">+ Zoom</button>
-      </div>
-    </header>
-    <div id="stage"><div id="canvas"></div></div>
-  </main>
-</body>
-</html>`;
+  </script>`;
+}
+
+// Devuelve el HTML completo con navegación, grafo y panel de salud del archivo.
+export function buildHtmlViewer(projectName, diagrams, metadata, files = []) {
+  const script = viewerScript(diagrams, files);
+  return `<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8">
+    <meta name="generated-at" content="${metadata.generatedAt}">
+    <title>Escarabajo Map — ${cleanText(projectName)}</title>${script}
+    <style>
+      body{margin:0;font-family:system-ui;background:#0f172a;color:#e2e8f0;display:flex;height:100vh}
+      aside{width:290px;background:#1e293b;padding:16px;overflow:auto}
+      main{flex:1;display:flex;flex-direction:column;overflow:hidden}
+      #nav button{display:block;width:100%;text-align:left;padding:9px;margin:4px 0;background:transparent;color:#cbd5e1;border:0;cursor:pointer}
+      #nav button.active,#nav button:hover{background:#f97316;color:#0f172a}
+      header{padding:12px;background:#1e293b;display:flex;justify-content:space-between}
+      #stage{flex:1;overflow:auto;padding:24px}#canvas{transform-origin:top left}
+      #details{white-space:pre-wrap;font-size:12px;color:#cbd5e1}
+    </style></head><body><aside><h2>Escarabajo Map</h2><div id="nav"></div>
+      <h3>Detalle del archivo</h3><pre id="details">Haz clic en un nodo del grafo.</pre></aside>
+    <main><header><strong>${cleanText(projectName)}</strong><div>
+      <button id="zoomOut">-</button><button id="reset">100%</button><button id="zoomIn">+</button>
+      </div></header><div id="stage"><div id="canvas"></div></div></main></body></html>`;
 }

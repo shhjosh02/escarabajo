@@ -1,15 +1,25 @@
 {
   "name": "escarabajo",
-  "version": "2.5.0",
+  "version": "3.1.0",
   "type": "module",
   "description": "Auditor AST, mentor de codigo y empaquetador de contexto con presupuesto de tokens",
   "bin": {
     "escarabajo": "./bin/escarabajo.js"
   },
   "dependencies": {
+    "@babel/generator": "^8.1.9",
     "@babel/parser": "^7.26.0",
     "@babel/traverse": "^7.26.0",
+    "@clack/prompts": "^1.9.0",
+    "chokidar": "^6.0.1",
     "commander": "^12.1.0",
-    "picocolors": "^1.1.1"
+    "gpt-tokenizer": "^4.1.2",
+    "ignore": "^7.0.18",
+    "picocolors": "^1.1.1",
+    "web-tree-sitter": "^0.27.3",
+    "zod": "^4.6.7"
+  },
+  "scripts": {
+    "test": "node --test"
   }
 }
