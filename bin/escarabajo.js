@@ -1,12 +1,18 @@
 #!/usr/bin/env node
+// === BLOQUE 1: Dependencias y ajustes del CLI ===
+// Conecta los módulos de análisis y prepara el menú de comandos v3.
 import path from "node:path";
 import { Command } from "commander";
 import pc from "picocolors";
 import { scanProject } from "../src/scanner.js";
 import { analyzeProject } from "../src/analyzer.js";
-import { exportMapBundle, exportImpactReport, formatAudit } from "../src/exporter.js";
+import { exportMapBundle, exportImpactReport, formatAudit, formatDoctor } from "../src/exporter.js";
+import { explainFile } from "../src/mentor.js";
+import { runInteractive } from "../src/interactive.js";
+import { startWatcher } from "../src/watcher.js";
 import {
   exportPack,
+  exportBriefing,
   exportDiff,
   inspectSymbols,
   exportSurgicalSlice,
@@ -15,11 +21,14 @@ import {
 
 const program = new Command();
 
+// Configuración compartida de nombre, descripción y versión.
 program
   .name("escarabajo")
-  .description("Escarabajo v2.5 — Rayos X de arquitectura, empaquetado para IA, auditoría de contratos y edición quirúrgica")
-  .version("2.5.0");
+  .description("Escarabajo v3.0 — análisis de arquitectura, mentoría, salud y contexto para IA")
+  .version("3.0.0");
 
+// === BLOQUE 2: Mapa y preparación de contexto ===
+// Cada comando construye el análisis una sola vez y delega la escritura al módulo responsable.
 program
   .command("mapa")
   .description("Genera map/ con PNG, visor.html, ARQUITECTURA.md y CONTRATOS.md (cruce FE↔BE y .env)")
@@ -46,13 +55,41 @@ program
   .description("Empaqueta archivos/carpetas (o rangos archivo:10-80) en un solo .md numerado con callers y tipos")
   .option("-o, --out <archivo>", "Ruta de salida", "map/PACK_contexto.md")
   .option("--no-deps", "No adjuntar automáticamente archivos de tipos/contratos importados")
+  .option("--max-tokens <n>", "Presupuesto máximo real de tokens", "8000")
+  .option("--skeleton", "Empaqueta firmas y contratos sin cuerpos internos")
+  .option("--prompt", "Añade instrucciones para devolver solo un parche JSON válido")
   .action((rutas, opts) => {
     const scan = scanProject(process.cwd());
     const analysis = analyzeProject(scan);
-    const res = exportPack(analysis, rutas, { outFile: opts.out, includeDeps: opts.deps });
+    const res = exportPack(analysis, rutas, {
+      outFile: opts.out, includeDeps: opts.deps, maxTokens: Number(opts.maxTokens),
+      skeleton: Boolean(opts.skeleton), prompt: Boolean(opts.prompt)
+    });
     console.log(pc.green(`✓ Pack generado: ${path.relative(process.cwd(), res.outPath)}`));
     console.log(pc.cyan(`  Archivos: ${res.filesCount} (+${res.autoDepsCount} tipos/contratos) | Líneas: ${res.totalLines} | ~${res.tokensEst.toLocaleString("en-US")} tokens`));
     res.skipped.forEach((s) => console.log(pc.yellow(`  ! Omitido: ${s}`)));
+  });
+
+program
+  .command("briefing <tarea>")
+  .description("Prepara contexto relevante completo y el esqueleto del resto del proyecto")
+  .option("-m, --max-tokens <n>", "Presupuesto máximo real de tokens", "8000")
+  .option("-o, --out <archivo>", "Ruta de salida", "map/BRIEFING.md")
+  .action((tarea, opts) => {
+    const analysis = analyzeProject(scanProject(process.cwd()));
+    const result = exportBriefing(analysis, tarea, { maxTokens: Number(opts.maxTokens), outFile: opts.out });
+    console.log(pc.green(`✓ Briefing generado: ${path.relative(process.cwd(), result.outPath)}`));
+    console.log(pc.cyan(`  Archivos: ${result.filesCount} | Relevantes y callers: ${result.relevant.length} | ${result.tokensEst} tokens`));
+  });
+
+// === BLOQUE 3: Inspección y cambios seguros ===
+// Los informes conservan comandos previos; aplicar valida y revierte si falla la verificación.
+program
+  .command("explicar <archivo>")
+  .description("Muestra la radiografía del archivo, sus callers, efectos y complejidad")
+  .action((archivo) => {
+    const analysis = analyzeProject(scanProject(process.cwd()));
+    console.log(explainFile(analysis, archivo));
   });
 
 program
@@ -103,8 +140,9 @@ program
   .command("aplicar <parche>")
   .description("Aplica un parche JSON quirúrgico con validación estricta de anclas (atómico: todo o nada)")
   .option("--dry-run", "Valida y simula el parche sin escribir en disco")
+  .option("--verify <cmd>", "Comando de verificación; si falla, revierte el parche")
   .action((parche, opts) => {
-    const res = applySurgicalPatch(process.cwd(), parche, { dryRun: Boolean(opts.dryRun) });
+    const res = applySurgicalPatch(process.cwd(), parche, { dryRun: Boolean(opts.dryRun), verify: opts.verify });
     const modeTag = res.dryRun ? pc.yellow("[DRY-RUN]") : pc.green("[APLICADO]");
     console.log(`${modeTag} ${res.description} (${res.filesTouched} archivo(s))`);
     for (const item of res.report) {
@@ -135,6 +173,20 @@ program
   });
 
 program
+  .command("doctor")
+  .description("Calcula el puntaje de salud del proyecto")
+  .option("--json", "Imprime únicamente el informe JSON")
+  .action((opts) => {
+    const analysis = analyzeProject(scanProject(process.cwd()));
+    console.log(formatDoctor(analysis, Boolean(opts.json)));
+  });
+
+program
+  .command("vigia")
+  .description("Activa el Modo Centinela para vigilar cambios en código")
+  .action(() => startWatcher(process.cwd()));
+
+program
   .command("arbol")
   .description("Imprime el árbol limpio de rutas y estadísticas rápidas")
   .action(() => {
@@ -143,4 +195,6 @@ program
     console.log(scan.treeText);
   });
 
-program.parse();
+// Si no hay argumentos, ofrece las mismas acciones en un menú guiado.
+if (process.argv.length === 2) await runInteractive();
+else program.parse();

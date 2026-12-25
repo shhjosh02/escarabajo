@@ -1,11 +1,19 @@
+// ============================================================================
+// src/scanner.js — Escáner de archivos con soporte real de .gitignore
+// ============================================================================
+
 import fs from "node:fs";
 import path from "node:path";
+import ignore from "ignore";
 
+// === BLOQUE 1: Reglas base y clasificación de extensiones ===
+// Carpetas pesadas o privadas que SIEMPRE se omiten, exista o no .gitignore.
 const IGNORED_DIRS = new Set([
   "node_modules", ".git", "dist", "build", ".next", ".venv", "venv",
   "map", "coverage", ".cache", "sessions", ".wwebjs_auth", "__pycache__"
 ]);
 
+// Archivos generados automáticamente que solo meten ruido al análisis.
 const IGNORED_FILES = new Set([
   "package-lock.json", "pnpm-lock.yaml", "yarn.lock", ".DS_Store"
 ]);
@@ -17,88 +25,118 @@ const TEXT_EXTS = new Set([
   ...CODE_EXTS,
   ...STYLE_EXTS,
   ...CONFIG_EXTS,
-  ".sql", ".md", ".py", ".java", ".html", ".htm", ".sh", ".dockerfile"
+  ".sql", ".md", ".py", ".java", ".cs", ".html", ".htm", ".sh", ".dockerfile"
 ]);
 
+const MAX_FILE_BYTES = 512_000;
+
+// === BLOQUE 2: Carga real de .gitignore y filtros de seguridad ===
 function shouldIgnoreDir(name) {
   return IGNORED_DIRS.has(name) || name.startsWith("auth_info");
-}
-
-function isSecretEnvFile(name) {
-  const lower = name.toLowerCase();
-  return lower === ".env" || (lower.startsWith(".env.") && !isEnvExampleFile(lower));
 }
 
 function isEnvExampleFile(name) {
   return /^\.env\.(example|sample|template)$/i.test(name);
 }
 
-function walk(rootDir, currentDir, files) {
-  const entries = fs.readdirSync(currentDir, { withFileTypes: true })
-    .sort((a, b) => a.name.localeCompare(b.name));
+// Detecta archivos .env reales (con contraseñas o API keys) para nunca exponerlos.
+function isSecretEnvFile(name) {
+  const lower = name.toLowerCase();
+  return lower === ".env" || (lower.startsWith(".env.") && !isEnvExampleFile(lower));
+}
 
-  for (const entry of entries) {
-    const absPath = path.join(currentDir, entry.name);
-    const relPath = path.relative(rootDir, absPath).replace(/\\/g, "/");
-
-    if (entry.isDirectory()) {
-      if (!shouldIgnoreDir(entry.name)) walk(rootDir, absPath, files);
-      continue;
-    }
-
-    if (IGNORED_FILES.has(entry.name)) continue;
-    const ext = path.extname(entry.name).toLowerCase();
-    const stat = fs.statSync(absPath);
-    if (stat.size > 512_000) continue;
-
-    const secretEnv = isSecretEnvFile(entry.name);
-    const envExample = isEnvExampleFile(entry.name);
-    const isCode = CODE_EXTS.has(ext);
-    const isSql = ext === ".sql";
-    const isStyle = STYLE_EXTS.has(ext);
-    const isHtml = ext === ".html" || ext === ".htm";
-    const isConfig = CONFIG_EXTS.has(ext) || envExample || entry.name === "Dockerfile";
-    const isPackable = !secretEnv && (TEXT_EXTS.has(ext) || envExample || entry.name === "Dockerfile");
-
-    let content = "";
-    let lines = 0;
-    if (isPackable) {
-      try {
-        content = fs.readFileSync(absPath, "utf8");
-        lines = content ? content.split(/\r?\n/).length : 0;
-      } catch {
-        content = "";
-      }
-    }
-
-    const dir = path.dirname(relPath) === "." ? "raiz" : path.dirname(relPath);
-    files.push({
-      name: entry.name,
-      relPath,
-      absPath,
-      dir,
-      ext,
-      lines,
-      size: stat.size,
-      isCode,
-      isSql,
-      isStyle,
-      isHtml,
-      isConfig,
-      isSecretEnv: secretEnv,
-      isEnvExample: envExample,
-      isPackable,
-      content
-    });
+// Lee el archivo .gitignore de la raíz del proyecto si existe.
+function loadGitignore(rootDir) {
+  const ig = ignore();
+  const gitignorePath = path.join(rootDir, ".gitignore");
+  if (!fs.existsSync(gitignorePath)) {
+    return { ig, loaded: false };
+  }
+  try {
+    const raw = fs.readFileSync(gitignorePath, "utf8");
+    ig.add(raw);
+    return { ig, loaded: true };
+  } catch (error) {
+    throw new Error(`No se pudo leer ${gitignorePath}: ${error.message}`, { cause: error });
   }
 }
 
+// === BLOQUE 3: Recorrido recursivo de carpetas (walk) ===
+// Comprueba los filtros de una carpeta y actualiza el contador de omisiones.
+function skipDirectory(entry, relPath, ig, stats) {
+  const skip = shouldIgnoreDir(entry.name) || ig.ignores(`${relPath}/`);
+  if (skip) stats.ignoredCount += 1;
+  return skip;
+}
+
+// Comprueba filtros de archivo, conservando .env como registro sin leer su contenido.
+function skipFile(entry, relPath, ig, stats) {
+  const secretEnv = isSecretEnvFile(entry.name);
+  const envExample = isEnvExampleFile(entry.name);
+  const skip = IGNORED_FILES.has(entry.name) || (!secretEnv && !envExample && ig.ignores(relPath));
+  if (skip) stats.ignoredCount += 1;
+  return skip;
+}
+
+// Lee un archivo textual y construye sus indicadores para los demás módulos.
+function isPackableFile(entry, ext, envExample, secretEnv) {
+  return !secretEnv && (TEXT_EXTS.has(ext) || envExample || entry.name === "Dockerfile");
+}
+
+// Lee contenido solo cuando el tipo de archivo es seguro para empaquetar.
+function readContent(absPath, isPackable) {
+  if (!isPackable) return "";
+  try {
+    return fs.readFileSync(absPath, "utf8");
+  } catch (error) {
+    throw new Error(`No se pudo leer ${absPath}: ${error.message}`, { cause: error });
+  }
+}
+
+// Clasifica los datos del registro y evita leer cualquier archivo .env real.
+function createFileRecord(absPath, relPath, entry) {
+  const stat = fs.statSync(absPath);
+  if (stat.size > MAX_FILE_BYTES) return null;
+  const ext = path.extname(entry.name).toLowerCase();
+  const secretEnv = isSecretEnvFile(entry.name);
+  const envExample = isEnvExampleFile(entry.name);
+  const isPackable = isPackableFile(entry, ext, envExample, secretEnv);
+  const content = readContent(absPath, isPackable);
+  const dirName = path.dirname(relPath);
+  return {
+    name: entry.name, relPath, absPath, dir: dirName === "." ? "raiz" : dirName,
+    ext, lines: content ? content.split(/\r?\n/).length : 0, size: stat.size,
+    isCode: CODE_EXTS.has(ext), isSql: ext === ".sql", isStyle: STYLE_EXTS.has(ext),
+    isHtml: ext === ".html" || ext === ".htm",
+    isConfig: CONFIG_EXTS.has(ext) || envExample || entry.name === "Dockerfile",
+    isSecretEnv: secretEnv, isEnvExample: envExample, isPackable, content
+  };
+}
+
+// Recorre el árbol y deriva cada decisión de filtrado a una función acotada.
+function walk(rootDir, currentDir, ig, files, stats) {
+  const entries = fs.readdirSync(currentDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    const absPath = path.join(currentDir, entry.name);
+    const relPath = path.relative(rootDir, absPath).replace(/\\/g, "/");
+    if (entry.isDirectory()) {
+      if (!skipDirectory(entry, relPath, ig, stats)) walk(rootDir, absPath, ig, files, stats);
+      continue;
+    }
+    if (skipFile(entry, relPath, ig, stats)) continue;
+    const record = createFileRecord(absPath, relPath, entry);
+    if (record) files.push(record);
+    else stats.ignoredCount += 1;
+  }
+}
+
+// === BLOQUE 4: Árbol visual y función principal scanProject ===
 function buildTreeText(files) {
   const root = {};
   for (const file of files) {
     const parts = file.relPath.split("/");
     let node = root;
-    for (let i = 0; i < parts.length; i++) {
+    for (let i = 0; i < parts.length; i += 1) {
       const part = parts[i];
       if (!node[part]) node[part] = i === parts.length - 1 ? { __lines: file.lines } : {};
       node = node[part];
@@ -122,9 +160,14 @@ function buildTreeText(files) {
   return lines.join("\n");
 }
 
+// Punto de entrada público: escanea la carpeta raíz y devuelve el inventario completo.
 export function scanProject(rootDir) {
+  const { ig, loaded: gitignoreLoaded } = loadGitignore(rootDir);
   const files = [];
-  walk(rootDir, rootDir, files);
+  const stats = { ignoredCount: 0 };
+  const scanWarnings = [];
+
+  walk(rootDir, rootDir, ig, files, stats);
 
   const pkgFile = files.find((file) => file.relPath === "package.json");
   let stack = { name: path.basename(rootDir), dependencies: [] };
@@ -138,8 +181,8 @@ export function scanProject(rootDir) {
           ...(pkg.devDependencies || {})
         })
       };
-    } catch {
-      // Ignora package.json inválido.
+    } catch (error) {
+      scanWarnings.push(`No se pudo interpretar package.json: ${error.message}`);
     }
   }
 
@@ -148,6 +191,9 @@ export function scanProject(rootDir) {
     projectName: stack.name,
     stack,
     files,
-    treeText: buildTreeText(files)
+    treeText: buildTreeText(files),
+    gitignoreLoaded,
+    ignoredCount: stats.ignoredCount,
+    scanWarnings
   };
 }

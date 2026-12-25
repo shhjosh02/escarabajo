@@ -1,443 +1,419 @@
+// === BLOQUE 1: Seguridad, rutas y formato ===
+// Empaqueta código y aplica cambios sin permitir que una ruta salga del proyecto.
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
+import { parse } from "@babel/parser";
+import { z } from "zod";
+import { countTokens, DEFAULT_TOKEN_BUDGET } from "./tokens.js";
+import { skeletonFile } from "./skeleton.js";
 
-const LANG_BY_EXT = {
-  ".js": "js", ".mjs": "js", ".cjs": "js", ".jsx": "jsx", ".ts": "ts", ".tsx": "tsx",
-  ".css": "css", ".scss": "scss", ".sql": "sql", ".html": "html", ".htm": "html",
-  ".json": "json", ".yml": "yaml", ".yaml": "yaml", ".md": "markdown", ".sh": "bash",
-  ".py": "python", ".java": "java", ".example": "dotenv", ".sample": "dotenv", ".template": "dotenv"
-};
-const SECRET_ENV_PATTERN = /^\.env(?:\..+)?$/i;
-const SAFE_ENV_SUFFIXES = new Set([".example", ".sample", ".template"]);
+const SECRET_ENV = /^\.env(?:\..+)?$/i;
+const SAFE_ENV = new Set([".example", ".sample", ".template"]);
+const EXT_LANG = { ".js": "js", ".mjs": "js", ".cjs": "js", ".jsx": "jsx", ".ts": "ts", ".tsx": "tsx", ".py": "python", ".sql": "sql", ".cs": "csharp", ".java": "java" };
+const ReplaceSchema = z.object({ file: z.string().min(1), find: z.string().min(1), replace: z.string() }).strict();
+const InsertSchema = z.object({
+  file: z.string().min(1), mode: z.enum(["insert_after", "insert_before"]),
+  anchor: z.string().min(1), content: z.string()
+}).strict();
+const ChangeSchema = z.union([ReplaceSchema, InsertSchema]);
+const PatchSchema = z.union([
+  ChangeSchema,
+  z.object({ description: z.string().optional(), changes: z.array(ChangeSchema).min(1) }).strict()
+]);
 
-function isSecretEnvPath(relPath) {
-  const name = path.posix.basename(relPath).toLowerCase();
-  if (!SECRET_ENV_PATTERN.test(name)) return false;
-  const suffix = name.slice(".env".length);
-  return suffix === "" || !SAFE_ENV_SUFFIXES.has(suffix);
-}
-
-function getFenceLang(relPath) {
-  const base = path.basename(relPath).toLowerCase();
-  if (base.startsWith(".env")) return "dotenv";
-  if (base === "dockerfile") return "dockerfile";
-  return LANG_BY_EXT[path.extname(relPath).toLowerCase()] ?? "text";
-}
-
-function getGitCommit(rootDir) {
-  try {
-    return execFileSync("git", ["rev-parse", "--short=12", "HEAD"], {
-      cwd: rootDir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"]
-    }).trim();
-  } catch {
-    return "";
-  }
-}
-
-function formatWithLineNumbers(content, startLine = 1, endLine = null) {
-  const lines = String(content).split(/\r?\n/);
-  const from = Math.max(1, startLine);
-  const to = endLine == null ? lines.length : Math.min(lines.length, endLine);
-  const slice = lines.slice(from - 1, to);
-  const pad = Math.max(3, String(to).length);
-  return {
-    from, to, lineCount: slice.length,
-    text: slice.map((line, index) => `${String(from + index).padStart(pad, "0")} | ${line}`).join("\n")
-  };
-}
-
-function estimateTokens(text) {
-  return Math.ceil(String(text ?? "").length / 4);
-}
-
-function cleanRelativePath(input) {
-  const normalized = String(input).replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/$/, "");
-  if (!normalized || normalized === "." || normalized.split("/").some((part) => part === "..")) {
-    if (normalized === "") return "";
+// Convierte ruta relativa o absoluta interna a una ruta relativa segura.
+export function cleanRelativePath(input, rootDir = process.cwd()) {
+  const raw = String(input).replace(/\\/g, "/");
+  const root = path.resolve(rootDir);
+  const absolute = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(root, raw);
+  const relative = path.relative(root, absolute);
+  if (relative === ".") return "";
+  if (!relative || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
     throw new Error(`Ruta fuera del proyecto o no válida: ${input}`);
   }
-  return normalized;
+  const clean = relative.split(path.sep).join("/");
+  const base = path.posix.basename(clean).toLowerCase();
+  if (SECRET_ENV.test(base) && !SAFE_ENV.has(base.slice(4))) throw new Error(`No se permite acceder a archivos .env reales: ${clean}`);
+  return clean;
 }
 
-function parseTargetSpec(rawTarget) {
-  const clean = String(rawTarget).replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/$/, "");
-  const match = clean.match(/^(.*):(\d+)-(\d+)$/);
-  if (!match) return { targetPath: clean, startLine: null, endLine: null };
-  const startLine = Number(match[2]);
-  const endLine = Number(match[3]);
-  if (startLine < 1 || endLine < startLine) throw new Error(`Rango de líneas no válido: ${rawTarget}`);
-  return { targetPath: cleanRelativePath(match[1]), startLine, endLine };
+// Da formato numerado para mantener ubicaciones precisas en los packs.
+function numbered(content, from = 1, to = null) {
+  const lines = String(content).split(/\r?\n/);
+  const end = to ?? lines.length;
+  return lines.slice(from - 1, end).map((line, index) => `${String(from + index).padStart(3, "0")} | ${line}`).join("\n");
 }
 
-function isTypeOrContractFile(relPath, info) {
-  const lower = relPath.toLowerCase();
-  return lower.includes("/types/") || lower.endsWith(".d.ts") ||
-    /(?:^|\/)(?:types?|interfaces?|contracts?|schemas?)\.[tj]sx?$/.test(lower) ||
-    Boolean(info?.hasTypes);
+// Evita que el contenido de una ruta secreta llegue al texto o al diff generado.
+function isSecret(relPath) {
+  const name = path.posix.basename(relPath).toLowerCase();
+  return SECRET_ENV.test(name) && !SAFE_ENV.has(name.slice(4));
 }
 
-function resolveOutPath(rootDir, outFile) {
-  return path.isAbsolute(outFile) ? outFile : path.join(rootDir, outFile);
+// === BLOQUE 2: Selección y armado de packs ===
+// Convierte un argumento archivo:inicio-fin en sus partes y valida sus límites.
+function parseTarget(raw, rootDir) {
+  const match = String(raw).match(/^(.*):(\d+)-(\d+)$/);
+  if (!match) return { relPath: cleanRelativePath(raw, rootDir), start: null, end: null };
+  const start = Number(match[2]);
+  const end = Number(match[3]);
+  if (start < 1 || end < start) throw new Error(`Rango de líneas no válido: ${raw}`);
+  return { relPath: cleanRelativePath(match[1], rootDir), start, end };
 }
 
-export function exportPack(analysis, rawTargets, { outFile = "map/PACK_contexto.md", includeDeps = true } = {}) {
-  const { rootDir, projectName, files } = analysis.scan;
-  const fileMap = new Map(files.map((file) => [file.relPath, file]));
-  const selectedEntries = [];
-  const selectedKeys = new Set();
+// Encuentra archivos solicitados y descarta cualquier archivo secreto o no textual.
+function targetMatches(files, targetPath) {
+  const direct = files.find((file) => file.relPath === targetPath);
+  return { direct, matches: direct ? [direct] : files.filter((file) =>
+    targetPath === "" || file.relPath.startsWith(`${targetPath}/`)
+  ) };
+}
+
+// Añade un archivo validado al pack o conserva la razón por la que se omite.
+function addPackFile(selected, skipped, file, target, direct) {
+  if (isSecret(file.relPath) || file.isSecretEnv || !file.isPackable) {
+    skipped.push(`${file.relPath} (bloqueado: secreto, binario o no textual)`);
+    return;
+  }
+  if (target.end && target.end > file.lines) throw new Error(`El rango excede ${file.relPath} (${file.lines} líneas).`);
+  const key = `${file.relPath}:${direct ? target.start ?? "" : ""}-${direct ? target.end ?? "" : ""}`;
+  selected.set(key, { file, start: direct ? target.start : null, end: direct ? target.end : null });
+}
+
+// Resuelve cada argumento a archivos y deja constancia de los omitidos.
+function selectPackFiles(analysis, targets) {
+  const { files, rootDir } = analysis.scan;
+  const selected = new Map();
   const skipped = [];
-
-  for (const raw of rawTargets) {
-    const { targetPath, startLine, endLine } = parseTargetSpec(raw);
-    if (isSecretEnvPath(targetPath)) {
-      skipped.push(`${targetPath} (bloqueado: .env real)`);
-      continue;
-    }
-    if (fileMap.has(targetPath)) {
-      const file = fileMap.get(targetPath);
-      if (file.isSecretEnv || !file.isPackable) {
-        skipped.push(`${targetPath} (bloqueado: archivo secreto, binario o no textual)`);
-        continue;
-      }
-      if (startLine && endLine > file.lines) throw new Error(`El rango excede ${targetPath} (${file.lines} líneas).`);
-      const key = `${targetPath}:${startLine ?? ""}-${endLine ?? ""}`;
-      if (!selectedKeys.has(key)) {
-        selectedKeys.add(key);
-        selectedEntries.push({ file, startLine, endLine });
-      }
-      continue;
-    }
-    const matchingFiles = files.filter((file) =>
-      targetPath === "" || file.relPath.startsWith(`${targetPath}/`)
-    );
-    if (!matchingFiles.length) {
-      skipped.push(`${raw} (no encontrado)`);
-      continue;
-    }
-    for (const file of matchingFiles) {
-      if (isSecretEnvPath(file.relPath) || file.isSecretEnv) {
-        skipped.push(`${file.relPath} (bloqueado: .env real)`);
-        continue;
-      }
-      if (!file.isPackable) continue;
-      const key = `${file.relPath}:-`;
-      if (!selectedKeys.has(key)) {
-        selectedKeys.add(key);
-        selectedEntries.push({ file, startLine: null, endLine: null });
-      }
-    }
+  for (const raw of targets) {
+    const target = parseTarget(raw, rootDir);
+    const { direct, matches } = targetMatches(files, target.relPath);
+    if (!matches.length) skipped.push(`${raw} (no encontrado)`);
+    for (const file of matches) addPackFile(selected, skipped, file, target, direct);
   }
-  if (!selectedEntries.length) {
-    throw new Error(`No se pudo empaquetar ningún archivo válido. Revisados: ${rawTargets.join(", ")}`);
-  }
-
-  const selectedPaths = new Set(selectedEntries.map(({ file }) => file.relPath));
-  const callersSummary = [];
-  const autoDepFiles = new Map();
-  const touchedRoutes = new Set();
-  const touchedEnv = new Set();
-  for (const { file } of selectedEntries) {
-    const info = analysis.codeFiles.get(file.relPath);
-    if (!info) continue;
-    for (const route of info.routes) touchedRoutes.add(`${file.relPath} -> ${route}`);
-    for (const env of info.envVars) touchedEnv.add(env.name);
-    const callers = analysis.reverseDeps.get(file.relPath) ?? [];
-    if (callers.length) callersSummary.push({
-      target: file.relPath,
-      callers: callers.map((caller) => `\`${caller.from}:${caller.line}\``)
-    });
-    if (!includeDeps) continue;
-    for (const imported of info.imports) {
-      if (selectedPaths.has(imported.to) || autoDepFiles.has(imported.to)) continue;
-      const depFile = fileMap.get(imported.to);
-      const depInfo = analysis.codeFiles.get(imported.to);
-      if (depFile?.isPackable && !isSecretEnvPath(imported.to) &&
-          (imported.isTypeOnly || isTypeOrContractFile(imported.to, depInfo))) {
-        autoDepFiles.set(imported.to, depFile);
-      }
-    }
-  }
-
-  const sections = [];
-  let totalLines = 0;
-  for (const { file, startLine, endLine } of selectedEntries) {
-    const formatted = formatWithLineNumbers(file.content, startLine ?? 1, endLine);
-    totalLines += formatted.lineCount;
-    const range = startLine ? ` (L${formatted.from}-L${formatted.to})` : ` (${file.lines}L)`;
-    sections.push(
-      `### \`${file.relPath}\`${range}`, `\`\`\`${getFenceLang(file.relPath)}`,
-      formatted.text, "```", ""
-    );
-  }
-  if (autoDepFiles.size) {
-    sections.push("## Contexto de 1 salto — Tipos / Contratos importados", "");
-    for (const [relPath, file] of autoDepFiles) {
-      const formatted = formatWithLineNumbers(file.content);
-      totalLines += formatted.lineCount;
-      sections.push(
-        `### \`${relPath}\` (${file.lines}L — auto-incluido)`,
-        `\`\`\`${getFenceLang(relPath)}`, formatted.text, "```", ""
-      );
-    }
-  }
-
-  const generatedAt = new Date().toISOString();
-  const commit = getGitCommit(rootDir);
-  const buildDocument = (tokenCount) => {
-    const header = [
-      `# Pack de Contexto IA: ${projectName}`, "",
-      `- **Generado:** ${generatedAt}`,
-      `- **Commit:** ${commit || "No disponible"}`,
-      `- **Archivos incluidos:** ${selectedEntries.length} pedidos + ${autoDepFiles.size} contratos/tipos auto-adjuntados`,
-      `- **Líneas empaquetadas:** ${totalLines}`,
-      `- **Tokens estimados:** ~${tokenCount.toLocaleString("en-US")}`, ""
-    ];
-    if (skipped.length) header.push("### Omitidos", ...skipped.map((item) => `- ${item}`), "");
-    header.push("## Anti-desvío (Callers y Contratos afectados)", "");
-    if (callersSummary.length) {
-      header.push("**Quién importa estos archivos (NO romper):**");
-      for (const item of callersSummary) header.push(`- \`${item.target}\` ← ${item.callers.join(", ")}`);
-      header.push("");
-    } else header.push("- Ningún archivo interno importa directamente los archivos seleccionados.", "");
-    if (touchedRoutes.size) header.push("**Rutas HTTP tocadas:**", ...[...touchedRoutes].map((route) => `- \`${route}\``), "");
-    if (touchedEnv.size) header.push(
-      `**Variables de entorno referenciadas:** ${[...touchedEnv].sort().map((name) => `\`${name}\``).join(", ")}`, ""
-    );
-    header.push("## Código fuente numerado", "");
-    return [...header, ...sections].join("\n");
-  };
-  const draft = buildDocument(0);
-  const tokensEst = estimateTokens(draft);
-  const output = buildDocument(tokensEst);
-  const outPath = resolveOutPath(rootDir, outFile);
-  fs.mkdirSync(path.dirname(outPath), { recursive: true });
-  fs.writeFileSync(outPath, `${output}\n`, "utf8");
-  return { outPath, filesCount: selectedEntries.length, autoDepsCount: autoDepFiles.size, totalLines, tokensEst, skipped };
+  if (!selected.size) throw new Error(`No se pudo empaquetar ningún archivo válido. Revisados: ${targets.join(", ")}`);
+  return { entries: [...selected.values()], skipped };
 }
 
+// Añade archivos de tipos importados a un salto de distancia si son seguros.
+function findAutoDependencies(analysis, entries) {
+  const selected = new Set(entries.map(({ file }) => file.relPath));
+  const dependencies = new Map();
+  for (const { file } of entries) {
+    const info = analysis.codeFiles.get(file.relPath);
+    for (const imported of info?.imports ?? []) {
+      const dep = analysis.scan.files.find((item) => item.relPath === imported.to);
+      if (dep?.isPackable && !isSecret(imported.to) &&
+          (imported.isTypeOnly || /types?|interfaces?|contracts?|schemas?/i.test(imported.to))) {
+        if (!selected.has(dep.relPath)) dependencies.set(dep.relPath, dep);
+      }
+    }
+  }
+  return [...dependencies.values()];
+}
+
+// Arma una sección individual conservando el nombre de lenguaje de su bloque.
+function renderPackEntry(entry, skeleton) {
+  const { file, start, end } = entry;
+  const content = skeleton && file.isCode ? skeletonFile(file) :
+    start ? numbered(file.content, start, end) : numbered(file.content);
+  const language = EXT_LANG[file.ext] ?? "text";
+  return `### \`${file.relPath}\`\n\n\`\`\`${language}\n${content}\n\`\`\``;
+}
+
+// Agrega una cabecera de instrucciones estrictas para generar parches compatibles.
+function promptHeader() {
+  return "## Instrucción para la IA\nDevuelve únicamente JSON válido para `escarabajo aplicar`, sin Markdown ni explicación. Usa `{ \"description\": \"...\", \"changes\": [{ \"file\": \"ruta\", \"find\": \"texto exacto\", \"replace\": \"texto nuevo\" }] }`. No incluyas archivos `.env` reales.\n\n";
+}
+
+// Genera el documento hasta el presupuesto real; omite secciones completas al excederlo.
+function buildBudgetedDocument(analysis, sections, skipped, limit, addPrompt, prefix = "", callers = []) {
+  const head = addPrompt ? promptHeader() : "";
+  const compose = (accepted) => {
+    const callerList = callers.length ? `\n## Callers que deben conservarse\n${callers.map((item) => `- ${item}`).join("\n")}\n` : "";
+    const skippedList = skipped.length ? `\n## Omitidos\n${skipped.map((item) => `- ${item}`).join("\n")}\n` : "";
+    return `${prefix}${head}# Pack de Contexto IA: ${analysis.scan.projectName}\n\n- **Archivos incluidos:** ${accepted.length}\n- **Presupuesto:** ${limit} tokens\n${callerList}${skippedList}\n## Código fuente\n\n${accepted.join("\n\n")}\n`;
+  };
+  const accepted = [];
+  for (const section of sections) {
+    if (countTokens(compose([...accepted, section])) <= limit) accepted.push(section);
+  }
+  const output = compose(accepted);
+  const tokens = countTokens(output);
+  if (tokens > limit) throw new Error(`La cabecera del pack excede el presupuesto de ${limit} tokens.`);
+  return { output, tokens, included: accepted.length };
+}
+
+// Busca palabras de la tarea en rutas y contenido de cada módulo.
+function rankTaskFiles(analysis, task) {
+  const terms = [...new Set(String(task).toLowerCase().match(/[\p{L}\p{N}_-]{3,}/gu) ?? [])];
+  return [...analysis.codeFiles.values()].map((info) => {
+    const file = analysis.scan.files.find((item) => item.relPath === info.relPath);
+    const text = `${info.relPath} ${file?.content ?? ""}`.toLowerCase();
+    return { file, score: terms.reduce((sum, term) => sum + (text.includes(term) ? 1 : 0), 0) };
+  }).filter((item) => item.file).sort((a, b) => b.score - a.score);
+}
+
+// Genera un briefing con coincidencias y callers completos, más firmas para el resto.
+export function exportBriefing(analysis, task, { outFile = "map/BRIEFING.md", maxTokens = DEFAULT_TOKEN_BUDGET } = {}) {
+  const limit = Number(maxTokens);
+  if (!Number.isInteger(limit) || limit < 1) throw new Error("-m/--max-tokens debe ser un entero mayor que cero.");
+  const ranked = rankTaskFiles(analysis, task);
+  const relevant = new Set(ranked.filter((item) => item.score > 0).map((item) => item.file.relPath));
+  if (!relevant.size && ranked.length) relevant.add(ranked[0].file.relPath);
+  const full = new Set(relevant);
+  for (const relPath of relevant) {
+    for (const caller of analysis.reverseDeps.get(relPath) ?? []) full.add(caller.from);
+  }
+  const allSections = ranked.map(({ file }) => {
+    const entry = { file, start: null, end: null };
+    return renderPackEntry(entry, !full.has(file.relPath));
+  });
+  const prefix = `# Briefing: ${task}\n\nArchivos relacionados completos: ${[...full].join(", ") || "ninguno"}\n\n`;
+  const built = buildBudgetedDocument(analysis, allSections, [], limit, false, prefix);
+  const output = built.output;
+  const outputPath = path.resolve(analysis.scan.rootDir, outFile);
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  fs.writeFileSync(outputPath, output, "utf8");
+  return { outPath: outputPath, filesCount: built.included, tokensEst: countTokens(output), relevant: [...full] };
+}
+
+// === BLOQUE 3: Exportadores públicos de contexto y Git ===
+// Empaqueta las rutas elegidas con tokens reales, modo esqueleto y presupuesto opcional.
+export function exportPack(analysis, targets, {
+  outFile = "map/PACK_contexto.md", includeDeps = true,
+  maxTokens = DEFAULT_TOKEN_BUDGET, skeleton = false, prompt = false
+} = {}) {
+  const limit = Number(maxTokens);
+  if (!Number.isInteger(limit) || limit < 1) throw new Error("--max-tokens debe ser un entero mayor que cero.");
+  const { entries, skipped } = selectPackFiles(analysis, targets);
+  const deps = includeDeps ? findAutoDependencies(analysis, entries) : [];
+  const all = [...entries, ...deps.map((file) => ({ file, start: null, end: null }))];
+  const sections = all.map((entry) => renderPackEntry(entry, skeleton));
+  const callers = entries.flatMap(({ file }) => (analysis.reverseDeps.get(file.relPath) ?? [])
+    .map((caller) => `\`${file.relPath}\` ← \`${caller.from}:${caller.line}\``));
+  const result = buildBudgetedDocument(analysis, sections, skipped, limit, prompt, "", callers);
+  const outputPath = path.resolve(analysis.scan.rootDir, outFile);
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  fs.writeFileSync(outputPath, result.output, "utf8");
+  return {
+    outPath: outputPath, filesCount: result.included, autoDepsCount: Math.max(0, result.included - entries.length),
+    totalLines: all.filter((item) => result.output.includes(`\`${item.file.relPath}\``)).reduce((sum, item) => sum + item.file.lines, 0),
+    tokensEst: result.tokens, skipped
+  };
+}
+
+// Ejecuta Git sin convertir errores legítimos en un éxito aparente.
+function runGit(rootDir, args) {
+  try {
+    return execFileSync("git", args, { cwd: rootDir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch (error) {
+    if (error.code === "ENOENT") throw new Error("No se encontró Git en el sistema.", { cause: error });
+    if (error.status === 128) return "";
+    throw error;
+  }
+}
+
+// Elimina del diff cualquier bloque cuyo archivo sea un .env real.
+function redactSecretDiff(diff) {
+  const chunks = [];
+  for (const line of String(diff).split(/\r?\n/)) {
+    if (line.startsWith("diff --git ")) chunks.push([]);
+    if (!chunks.length) chunks.push([]);
+    chunks[chunks.length - 1].push(line);
+  }
+  return chunks.filter((lines) => {
+    const header = lines.find((line) => line.startsWith("diff --git "));
+    if (!header) return true;
+    const match = header.match(/^diff --git (?:"a\/([^"]+)"|a\/(.+?)) (?:"b\/([^"]+)"|b\/(.+))$/);
+    const filename = match?.[1] ?? match?.[2] ?? "";
+    return !isSecret(filename);
+  }).map((lines) => lines.join("\n")).join("\n");
+}
+
+// Añade quién importa los archivos tocados al informe de diff.
+function changedCallerLines(analysis, changed) {
+  return changed.flatMap((relPath) => (analysis.reverseDeps.get(relPath) ?? [])
+    .map((caller) => `- \`${relPath}\` ← \`${caller.from}:${caller.line}\``));
+}
+
+// Incluye archivos nuevos seguros con un límite para evitar paquetes enormes.
+function untrackedLines(rootDir, stagedOnly) {
+  if (stagedOnly) return [];
+  const paths = runGit(rootDir, ["ls-files", "--others", "--exclude-standard"])
+    .split(/\r?\n/).filter((item) => item && !item.startsWith("map/") && !isSecret(item));
+  return paths.flatMap((relPath) => {
+    const absolute = path.resolve(rootDir, relPath);
+    if (!fs.existsSync(absolute) || !fs.statSync(absolute).isFile()) return [];
+    const size = fs.statSync(absolute).size;
+    if (size > 200_000) return [`### \`${relPath}\` (omitido: ${size} bytes)`];
+    const language = EXT_LANG[path.extname(relPath).toLowerCase()] ?? "text";
+    return [`### \`${relPath}\`\n\n\`\`\`${language}\n${numbered(fs.readFileSync(absolute, "utf8"))}\n\`\`\``];
+  });
+}
+
+// Escribe el resumen de cambios de Git sin incluir archivos de entorno privados.
 export function exportDiff(analysis, { outFile = "map/DIFF_ia.md", stagedOnly = false } = {}) {
   const { rootDir, projectName } = analysis.scan;
-  const runGit = (args) => {
-    try {
-      return execFileSync("git", args, {
-        cwd: rootDir, encoding: "utf8", maxBuffer: 10 * 1024 * 1024,
-        stdio: ["ignore", "pipe", "ignore"]
-      }).trim();
-    } catch {
-      return "";
-    }
-  };
-  const statusShort = runGit(["status", "-s"]);
-  const diffStaged = runGit(["diff", "--cached"]);
-  const diffUnstaged = stagedOnly ? "" : runGit(["diff"]);
-  const untrackedFiles = (stagedOnly ? "" : runGit(["ls-files", "--others", "--exclude-standard"]))
-    .split(/\r?\n/)
-    .map((file) => file.trim())
-    .filter((file) => file && !file.startsWith("map/") && !isSecretEnvPath(file));
-  const changedPaths = statusShort.split(/\r?\n/)
-    .map((line) => line.slice(3).trim().replace(/^"|"$/g, ""))
-    .filter((file) => file && !isSecretEnvPath(file));
-  const affectedCallers = [];
-  for (const relPath of changedPaths) {
-    const callers = analysis.reverseDeps.get(relPath);
-    if (callers?.length) {
-      affectedCallers.push(`- \`${relPath}\` ← ${callers.map((caller) => `\`${caller.from}:${caller.line}\``).join(", ")}`);
-    }
-  }
-  const sections = ["## `git status -s`", "```text", statusShort || "(árbol limpio)", "```", ""];
-  if (affectedCallers.length) sections.push("## Callers potencialmente impactados por este diff", ...affectedCallers, "");
-  if (diffStaged) sections.push("## Diff en staging (`git diff --cached`)", "```diff", diffStaged, "```", "");
-  if (diffUnstaged) sections.push("## Diff sin stage (`git diff`)", "```diff", diffUnstaged, "```", "");
-  if (!diffStaged && !diffUnstaged) sections.push("## Diff", "_Sin cambios en archivos rastreados por Git._", "");
-  if (untrackedFiles.length) {
-    sections.push("## Archivos nuevos (untracked)", "");
-    for (const relPath of untrackedFiles) {
-      const absolute = path.join(rootDir, relPath);
-      const stat = fs.statSync(absolute);
-      if (stat.size > 200_000) {
-        sections.push(`### \`${relPath}\` _(omitido: ${stat.size} bytes)_`, "");
-        continue;
-      }
-      const content = fs.readFileSync(absolute, "utf8");
-      const formatted = formatWithLineNumbers(content);
-      sections.push(
-        `### \`${relPath}\` (${formatted.lineCount}L — nuevo)`,
-        `\`\`\`${getFenceLang(relPath)}`, formatted.text, "```", ""
-      );
-    }
-  }
-  const generatedAt = new Date().toISOString();
-  const commit = getGitCommit(rootDir);
-  const body = sections.join("\n");
-  const tokensEst = estimateTokens(body);
-  const markdown = [
-    `# Auditoría de Diff IA: ${projectName}`, "",
-    `- **Generado:** ${generatedAt}`,
-    `- **Commit base:** ${commit || "No disponible"}`,
-    `- **Archivos tocados:** ${changedPaths.length}`,
-    `- **Nuevos incluidos:** ${untrackedFiles.length}`,
-    `- **Tokens estimados:** ~${tokensEst.toLocaleString("en-US")}`, "", body
-  ].join("\n");
-  const outPath = resolveOutPath(rootDir, outFile);
-  fs.mkdirSync(path.dirname(outPath), { recursive: true });
-  fs.writeFileSync(outPath, `${markdown}\n`, "utf8");
-  return { outPath, changedCount: changedPaths.length, untrackedCount: untrackedFiles.length, tokensEst };
+  const status = runGit(rootDir, ["status", "-s"]);
+  const staged = redactSecretDiff(runGit(rootDir, ["diff", "--cached"]));
+  const unstaged = stagedOnly ? "" : redactSecretDiff(runGit(rootDir, ["diff"]));
+  const changed = status.split(/\r?\n/).map((line) => line.slice(3).trim()).filter((item) => item && !isSecret(item));
+  const callers = changedCallerLines(analysis, changed);
+  const untracked = untrackedLines(rootDir, stagedOnly);
+  const body = [`## Estado Git\n\`\`\`text\n${status || "(árbol limpio)"}\n\`\`\``,
+    staged && `## Cambios preparados\n\`\`\`diff\n${staged}\n\`\`\``,
+    unstaged && `## Cambios locales\n\`\`\`diff\n${unstaged}\n\`\`\``,
+    callers.length && `## Callers afectados\n${callers.join("\n")}`,
+    untracked.length && `## Archivos nuevos\n\n${untracked.join("\n\n")}`].filter(Boolean).join("\n\n");
+  const outputPath = path.resolve(rootDir, outFile);
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  fs.writeFileSync(outputPath, `# Diff IA: ${projectName}\n\n- Archivos tocados: ${changed.length}\n- Tokens: ${countTokens(body)}\n\n${body}\n`, "utf8");
+  return { outPath: outputPath, changedCount: changed.length, untrackedCount: untracked.length, tokensEst: countTokens(body) };
 }
 
-export function inspectSymbols(analysis, targetArg) {
-  const relPath = cleanRelativePath(targetArg);
+// === BLOQUE 4: Cirugía de código ===
+// Devuelve símbolos, rutas y callers para listar el contenido quirúrgico de un archivo.
+export function inspectSymbols(analysis, target) {
+  const relPath = cleanRelativePath(target, analysis.scan.rootDir);
   const info = analysis.codeFiles.get(relPath);
   if (!info) throw new Error(`No encontré el archivo de código: ${relPath}`);
-  return {
-    relPath, lines: info.lines, symbols: info.symbols, routes: info.routeDetails,
-    callers: analysis.reverseDeps.get(relPath) ?? []
-  };
+  return { relPath, lines: info.lines, symbols: info.symbols, routes: info.routeDetails, callers: analysis.reverseDeps.get(relPath) ?? [] };
 }
 
-export function exportSurgicalSlice(analysis, targetArg, selector, { contextLines = 5 } = {}) {
-  const { rootDir, files } = analysis.scan;
-  const relPath = cleanRelativePath(targetArg);
+// Extrae un símbolo o rango, añadiendo contexto y guardando un informe Markdown.
+export function exportSurgicalSlice(analysis, target, selector, { contextLines = 5 } = {}) {
+  const relPath = cleanRelativePath(target, analysis.scan.rootDir);
+  const file = analysis.scan.files.find((item) => item.relPath === relPath);
+  if (!file?.isPackable || isSecret(relPath)) throw new Error(`No encontré el archivo: ${relPath}`);
   const info = analysis.codeFiles.get(relPath);
-  const file = files.find((item) => item.relPath === relPath);
-  if (!file?.isPackable || isSecretEnvPath(relPath)) throw new Error(`No encontré el archivo: ${relPath}`);
-  const context = Math.max(0, Math.floor(contextLines));
-  let startLine = 1;
-  let endLine = file.lines;
-  let label = String(selector);
-  const rangeMatch = label.match(/^(\d+)-(\d+)$/);
-  if (rangeMatch) {
-    const start = Number(rangeMatch[1]);
-    const end = Number(rangeMatch[2]);
-    if (start < 1 || end < start || end > file.lines) throw new Error(`Rango no válido para ${relPath}: ${label}`);
-    startLine = Math.max(1, start - context);
-    endLine = Math.min(file.lines, end + context);
-  } else if (info) {
-    const symbol = info.symbols.find((item) => item.name === label) ??
-      info.symbols.find((item) => item.name.toLowerCase().includes(label.toLowerCase()));
-    if (!symbol) {
-      const available = info.symbols.map((item) => `${item.name} (L${item.startLine}-L${item.endLine})`).join(", ");
-      throw new Error(`No encontré el símbolo "${label}" en ${relPath}. Disponibles: ${available || "ninguno"}`);
-    }
-    label = `${symbol.kind} ${symbol.name} (L${symbol.startLine}-L${symbol.endLine})`;
-    startLine = Math.max(1, symbol.startLine - context);
-    endLine = Math.min(file.lines, symbol.endLine + context);
-  } else throw new Error(`No hay símbolos analizados para ${relPath}; indica un rango de líneas.`);
-
-  const formatted = formatWithLineNumbers(file.content, startLine, endLine);
-  const callers = analysis.reverseDeps.get(relPath) ?? [];
-  const markdown = [
-    `# Cirugía de Código: \`${relPath}\` → ${label}`, "",
-    `- **Ventana extraída:** L${formatted.from}-L${formatted.to} de ${file.lines} líneas (±${context} contexto)`,
-    `- **Imports internos:** ${info?.imports.map((item) => `\`${item.to}\``).join(", ") || "Ninguno"}`,
-    `- **Callers:** ${callers.map((item) => `\`${item.from}:${item.line}\``).join(", ") || "Ninguno"}`,
-    "", `\`\`\`${getFenceLang(relPath)}`, formatted.text, "```"
-  ].join("\n");
-  const slug = `${path.basename(relPath)}_${String(selector)}`.replace(/[^a-zA-Z0-9]+/g, "_");
-  const outPath = path.join(rootDir, "map", `CIRUGIA_${slug}.md`);
-  fs.mkdirSync(path.dirname(outPath), { recursive: true });
-  fs.writeFileSync(outPath, `${markdown}\n`, "utf8");
-  return { outPath, label, from: formatted.from, to: formatted.to, tokensEst: estimateTokens(markdown) };
+  const { start, end } = resolveSurgicalRange(info, file, selector, contextLines, relPath);
+  const outputPath = path.join(analysis.scan.rootDir, "map", `CIRUGIA_${path.basename(relPath)}.md`);
+  const text = `# Cirugía de código: \`${relPath}\`\n\nCallers: ${(analysis.reverseDeps.get(relPath) ?? []).map((item) => item.from).join(", ") || "ninguno"}\n\n\`\`\`${EXT_LANG[file.ext] ?? "text"}\n${numbered(file.content, start, end)}\n\`\`\`\n`;
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  fs.writeFileSync(outputPath, text, "utf8");
+  return { outPath: outputPath, label: String(selector), from: start, to: end, tokensEst: countTokens(text) };
 }
 
-function assertInsideRoot(rootDir, relPath) {
-  const absolute = path.resolve(rootDir, relPath);
-  const relative = path.relative(path.resolve(rootDir), absolute);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) {
-    throw new Error(`No se permite modificar una ruta fuera del proyecto: ${relPath}`);
-  }
-  if (isSecretEnvPath(relPath)) throw new Error(`No se permite modificar archivos .env reales: ${relPath}`);
-  return absolute;
+// Elige los límites para símbolo o rango y valida que queden dentro del archivo.
+function resolveSurgicalRange(info, file, selector, contextLines, relPath) {
+  const match = String(selector).match(/^(\d+)-(\d+)$/);
+  const symbol = info?.symbols.find((item) => item.name === selector);
+  if (!match && !symbol) throw new Error(`No encontré el símbolo o rango "${selector}" en ${relPath}.`);
+  const first = match ? Number(match[1]) : symbol.startLine;
+  const last = match ? Number(match[2]) : symbol.endLine;
+  if (first < 1 || last < first || last > file.lines) throw new Error(`Rango no válido para ${relPath}: ${selector}`);
+  const context = Math.max(0, Number(contextLines) || 0);
+  return { start: Math.max(1, first - context), end: Math.min(file.lines, last + context) };
 }
 
-function findUnique(text, needle, label, changeNumber, relPath) {
-  if (!needle) throw new Error(`Cambio #${changeNumber} (${relPath}): ${label} no puede estar vacío.`);
+// === BLOQUE 5: Validación, escritura y reversión de parches ===
+// Comprueba que una ancla aparezca exactamente una vez antes de modificarla.
+function uniqueMatch(text, needle, changeNumber, label) {
   const first = text.indexOf(needle);
-  if (first === -1) throw new Error(`Cambio #${changeNumber} (${relPath}): no se encontró ${label} exacto.`);
-  if (text.indexOf(needle, first + 1) !== -1) {
-    throw new Error(`Cambio #${changeNumber} (${relPath}): ${label} aparece más de una vez; hazlo más específico.`);
-  }
+  if (first < 0) throw new Error(`Cambio #${changeNumber}: no se encontró ${label} exacto.`);
+  if (text.indexOf(needle, first + 1) >= 0) throw new Error(`Cambio #${changeNumber}: ${label} aparece varias veces.`);
   return first;
 }
 
-export function applySurgicalPatch(rootDir, patchFileArg, { dryRun = false } = {}) {
-  const patchPath = path.isAbsolute(patchFileArg) ? patchFileArg : path.join(rootDir, patchFileArg);
-  if (!fs.existsSync(patchPath)) throw new Error(`No existe el archivo de parche: ${patchFileArg}`);
-  const spec = JSON.parse(fs.readFileSync(patchPath, "utf8"));
-  const changes = Array.isArray(spec.changes) ? spec.changes : [spec];
-  if (!changes.length || changes.some((change) => !change || typeof change !== "object")) {
-    throw new Error(`El parche debe contener cambios válidos.`);
+// Valida el formato del parche y convierte errores de Zod en mensajes en español.
+function parsePatch(source) {
+  let raw;
+  try { raw = JSON.parse(source); } catch (error) { throw new Error(`El parche no es JSON válido: ${error.message}`); }
+  const result = PatchSchema.safeParse(raw);
+  if (!result.success) {
+    const details = result.error.issues.map((item) => `${item.path.join(".") || "parche"}: ${item.message}`).join("; ");
+    throw new Error(`Parche inválido: ${details}`);
   }
+  return result.data;
+}
 
-  const pendingWrites = new Map();
-  const originalContents = new Map();
+// Prepara resultados en memoria y confirma que cada archivo modificado siga siendo válido.
+function prepareChanges(rootDir, patch, changes) {
+  const pending = new Map();
+  const originals = new Map();
   const report = [];
-  for (let index = 0; index < changes.length; index += 1) {
-    const change = changes[index];
-    if (typeof change.file !== "string" || !change.file) throw new Error(`Cambio #${index + 1}: falta la propiedad "file".`);
-    const relPath = cleanRelativePath(change.file);
-    const absolute = assertInsideRoot(rootDir, relPath);
-    if (!fs.existsSync(absolute) || !fs.statSync(absolute).isFile()) {
-      throw new Error(`Cambio #${index + 1}: el archivo no existe: ${relPath}`);
-    }
-    const current = pendingWrites.get(absolute) ?? fs.readFileSync(absolute, "utf8");
-    if (!originalContents.has(absolute)) originalContents.set(absolute, current);
-    let updated;
-    if (typeof change.find === "string" && typeof change.replace === "string") {
-      const indexOfMatch = findUnique(current, change.find, 'bloque "find"', index + 1, relPath);
-      updated = current.slice(0, indexOfMatch) + change.replace + current.slice(indexOfMatch + change.find.length);
-      report.push({
-        file: relPath, action: "replace",
-        deltaLines: change.replace.split(/\r?\n/).length - change.find.split(/\r?\n/).length
-      });
-    } else if (["insert_after", "insert_before"].includes(change.mode) &&
-        typeof change.anchor === "string" && typeof change.content === "string") {
-      const anchorIndex = findUnique(current, change.anchor, '"anchor"', index + 1, relPath);
-      const insertAt = change.mode === "insert_after" ? anchorIndex + change.anchor.length : anchorIndex;
-      updated = current.slice(0, insertAt) + change.content + current.slice(insertAt);
-      report.push({ file: relPath, action: change.mode, deltaLines: change.content.split(/\r?\n/).length - 1 });
-    } else {
-      throw new Error(`Cambio #${index + 1} (${relPath}): usa { file, find, replace } o { file, mode, anchor, content }.`);
-    }
-    pendingWrites.set(absolute, updated);
-  }
+  changes.forEach((change, index) => processChange(rootDir, change, index, pending, originals, report));
+  for (const [absolute, content] of pending) validateSyntax(absolute, content);
+  return { pending, originals, report };
+}
 
-  if (!dryRun) {
-    const staged = [];
-    const committed = [];
-    try {
-      for (const [absolute, content] of pendingWrites) {
-        const temporary = `${absolute}.escarabajo-${randomUUID()}.tmp`;
-        fs.writeFileSync(temporary, content, { encoding: "utf8", flag: "wx" });
-        staged.push({ absolute, temporary });
-      }
-      for (const item of staged) {
-        fs.renameSync(item.temporary, item.absolute);
-        committed.push(item.absolute);
-      }
-    } catch (error) {
-      for (const item of staged) {
-        if (fs.existsSync(item.temporary)) fs.rmSync(item.temporary, { force: true });
-      }
-      const rollbackErrors = [];
-      for (const absolute of committed.reverse()) {
-        try {
-          const temporary = `${absolute}.escarabajo-${randomUUID()}.tmp`;
-          fs.writeFileSync(temporary, originalContents.get(absolute), { encoding: "utf8", flag: "wx" });
-          fs.renameSync(temporary, absolute);
-        } catch (rollbackError) {
-          rollbackErrors.push(rollbackError);
-        }
-      }
-      if (rollbackErrors.length) {
-        throw new AggregateError([error, ...rollbackErrors], "El parche falló y no se pudieron revertir todos los archivos.");
-      }
-      throw error;
-    }
+// Prepara un cambio de reemplazo o inserción después de validar su archivo y ancla.
+function readChangeTarget(rootDir, change, number, pending, originals) {
+  const rel = cleanRelativePath(change.file, rootDir);
+  const absolute = path.resolve(rootDir, rel);
+  if (!fs.existsSync(absolute) || !fs.statSync(absolute).isFile()) throw new Error(`Cambio #${number}: no existe el archivo ${rel}.`);
+  assertRealPathInside(rootDir, absolute, number);
+  const current = pending.get(absolute) ?? fs.readFileSync(absolute, "utf8");
+  if (!originals.has(absolute)) originals.set(absolute, current);
+  return { rel, absolute, current };
+}
+
+// Verifica también los enlaces simbólicos para impedir escribir fuera de la raíz real.
+function assertRealPathInside(rootDir, absolute, number) {
+  const rootReal = fs.realpathSync(rootDir);
+  const fileReal = fs.realpathSync(absolute);
+  const relative = path.relative(rootReal, fileReal);
+  if (relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new Error(`Cambio #${number}: la ruta apunta fuera del proyecto mediante un enlace simbólico.`);
   }
-  return {
-    description: spec.description || path.basename(patchPath),
-    dryRun, filesTouched: pendingWrites.size, report
-  };
+}
+
+// Calcula la posición donde se reemplaza o inserta el texto validado.
+function changeContent(change, current, number) {
+  const replacement = "find" in change;
+  const needle = replacement ? change.find : change.anchor;
+  const start = uniqueMatch(current, needle, number, replacement ? "find" : "anchor");
+  const insertAt = replacement || change.mode === "insert_before" ? start : start + needle.length;
+  const end = replacement ? start + needle.length : insertAt;
+  const content = replacement ? change.replace : change.content;
+  return { replacement, content, result: current.slice(0, insertAt) + content + current.slice(end), needle };
+}
+
+// Aplica un cambio a la versión en memoria y agrega su resumen al reporte.
+function processChange(rootDir, change, index, pending, originals, report) {
+  const number = index + 1;
+  const { rel, absolute, current } = readChangeTarget(rootDir, change, number, pending, originals);
+  const updated = changeContent(change, current, number);
+  pending.set(absolute, updated.result);
+  report.push({ file: rel, action: updated.replacement ? "replace" : change.mode, deltaLines: updated.content.split(/\r?\n/).length - (updated.replacement ? updated.needle.split(/\r?\n/).length : 1) });
+}
+
+// Comprueba sintaxis con Babel para JavaScript y TypeScript antes de escribir.
+function validateSyntax(filename, source) {
+  if (!/\.[cm]?[jt]sx?$/i.test(filename)) return;
+  parse(source, { sourceType: "unambiguous", plugins: ["typescript", "jsx", "decorators-legacy", "classProperties"] });
+}
+
+// Escribe todos los cambios o vuelve a guardar los originales si algo falla.
+function writeWithRollback(rootDir, pending, originals, verify) {
+  const written = [];
+  try {
+    for (const [filename, content] of pending) {
+      written.push(filename);
+      fs.writeFileSync(filename, content, "utf8");
+    }
+    if (verify) execSync(verify, { cwd: rootDir, stdio: "inherit" });
+  } catch (error) {
+    const failures = [];
+    for (const filename of written.reverse()) {
+      try { fs.writeFileSync(filename, originals.get(filename), "utf8"); }
+      catch (rollbackError) { failures.push(rollbackError); }
+    }
+    if (failures.length) throw new AggregateError([error, ...failures], "Falló la verificación y la reversión quedó incompleta.");
+    throw new Error(`Falló el parche o su verificación; los archivos originales fueron restaurados: ${error.message}`, { cause: error });
+  }
+}
+
+// Lee, valida y aplica el parche; un comando de verificación fallido provoca rollback.
+export function applySurgicalPatch(rootDir, patchFile, { dryRun = false, verify = "" } = {}) {
+  const inputPath = path.isAbsolute(patchFile) ? patchFile : path.resolve(rootDir, patchFile);
+  if (!fs.existsSync(inputPath)) throw new Error(`No existe el archivo de parche: ${patchFile}`);
+  const patch = parsePatch(fs.readFileSync(inputPath, "utf8"));
+  const changes = Array.isArray(patch.changes) ? patch.changes : [patch];
+  const prepared = prepareChanges(rootDir, patch, changes);
+  if (!dryRun) writeWithRollback(rootDir, prepared.pending, prepared.originals, verify);
+  return { description: patch.description ?? path.basename(inputPath), dryRun, filesTouched: prepared.pending.size, report: prepared.report };
 }

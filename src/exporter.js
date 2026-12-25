@@ -1,251 +1,176 @@
+// === BLOQUE 1: Salidas de mapas ===
+// Genera diagramas, documentación y visor a partir de un análisis ya calculado.
 import fs from "node:fs";
 import path from "node:path";
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import pc from "picocolors";
 import {
-  buildFlowDiagram,
-  buildMindmapDiagram,
-  buildErDiagram,
-  buildModuleDiagrams,
-  renderDiagramImage,
-  buildHtmlViewer
+  buildFlowDiagram, buildMindmapDiagram, buildErDiagram, buildModuleDiagrams,
+  renderDiagramImage, buildHtmlViewer
 } from "./diagrams.js";
 
-async function saveVisual(fileBase, code, renderImages) {
-  fs.writeFileSync(`${fileBase}.mmd`, code + "\n", "utf8");
-  if (!renderImages) return { png: false };
+// Obtiene el identificador de Git; un proyecto sin repositorio es un caso normal.
+function readCommit(rootDir) {
   try {
-    const png = await renderDiagramImage(code, "png");
-    fs.writeFileSync(`${fileBase}.png`, png);
-    return { png: true };
-  } catch (err) {
-    return { png: false, error: err.message };
+    return execFileSync("git", ["rev-parse", "--short=12", "HEAD"], {
+      cwd: rootDir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"]
+    }).trim();
+  } catch (error) {
+    if (error.code !== "ENOENT" && error.status !== 128) throw error;
+    return "";
   }
 }
 
+// Guarda el diagrama Mermaid y, si se pidió, intenta generar una imagen PNG.
+async function saveVisual(base, code, renderImages) {
+  fs.writeFileSync(`${base}.mmd`, `${code}\n`, "utf8");
+  if (!renderImages) return { png: false };
+  try {
+    fs.writeFileSync(`${base}.png`, await renderDiagramImage(code, "png"));
+    return { png: true };
+  } catch (error) {
+    return { png: false, error: error.message };
+  }
+}
+
+// Prepara los diagramas visuales y las rutas donde se guardan.
+function createDiagramTasks(analysis, mapDir, modDir) {
+  const flow = buildFlowDiagram(analysis);
+  const mindmap = buildMindmapDiagram(analysis);
+  const er = buildErDiagram(analysis);
+  const modules = buildModuleDiagrams(analysis);
+  const tasks = [
+    { label: "01_flujo_general", base: path.join(mapDir, "01_flujo_general"), code: flow },
+    { label: "02_mapa_mental", base: path.join(mapDir, "02_mapa_mental"), code: mindmap },
+    ...(er ? [{ label: "03_base_datos", base: path.join(mapDir, "03_base_datos"), code: er }] : []),
+    ...modules.map((item) => ({ label: `modulos/${item.slug}`, base: path.join(modDir, item.slug), code: item.code }))
+  ];
+  const diagrams = [
+    { title: "01. Flujo General", code: flow },
+    { title: "02. Mapa Mental", code: mindmap },
+    ...(er ? [{ title: "03. Base de Datos (ER)", code: er }] : []),
+    ...modules.map((item) => ({ title: `Módulo: ${item.dir}`, code: item.code }))
+  ];
+  return { tasks, diagrams, flow, er };
+}
+
+// Construye el documento de arquitectura con inventario y diagrama general.
+function architectureDocument(analysis, flow, commit, generatedAt) {
+  const { projectName, stack, treeText } = analysis.scan;
+  const table = [...analysis.codeFiles.values()].map((info) =>
+    `| \`${info.relPath}\` | ${info.role} | ${info.lines} | ${info.exports.slice(0, 4).join(", ") || "—"} |`
+  ).join("\n");
+  return [
+    `# Arquitectura: ${projectName}`, "", `Generado: ${generatedAt}`,
+    `Commit: ${commit || "No disponible"}`, `Dependencias: ${stack.dependencies.join(", ") || "ninguna"}`,
+    "", "## Árbol de archivos", "```text", treeText, "```", "",
+    "## Módulos", "| Archivo | Rol | Líneas | Exports |", "| --- | --- | ---: | --- |",
+    table, "", "## Flujo", "```mermaid", flow, "```"
+  ].join("\n");
+}
+
+// Resume llamadas de frontend enlazadas, huérfanas y rutas backend sin caller.
+function crossMapLines(analysis) {
+  const map = analysis.apiCrossMap;
+  const lines = ["## Cruce Frontend y backend"];
+  for (const item of map.matched) {
+    lines.push(`- ${item.methodMismatch ? "Método distinto" : "OK"}: \`${item.call.method} ${item.call.normalizedPath}\` → \`${item.route.method} ${item.route.normalizedPath}\``);
+  }
+  for (const item of map.orphanFrontend) lines.push(`- Sin backend: \`${item.method} ${item.normalizedPath}\` (${item.file}:${item.line})`);
+  for (const item of map.unusedBackend) lines.push(`- Ruta sin llamada frontend detectada: \`${item.method} ${item.normalizedPath}\` (${item.file}:${item.line})`);
+  if (!map.matched.length && !map.orphanFrontend.length && !map.unusedBackend.length) lines.push("- Sin rutas HTTP detectadas");
+  return lines;
+}
+
+// Construye la documentación contractual de rutas, entorno y tablas SQL.
+function contractDocument(analysis, commit, generatedAt) {
+  const routes = [...analysis.codeFiles.values()].flatMap((info) =>
+    info.routeDetails.map((route) => `- \`${route.method} ${route.normalizedPath}\` — \`${info.relPath}:${route.line}\``)
+  );
+  const env = analysis.envAudit.used.map((item) => `- \`${item.name}\``);
+  const tables = analysis.tables.map((table) =>
+    `### ${table.name}\n${table.columns.map((col) => `- ${col.name}: ${col.type}`).join("\n")}`
+  );
+  return [
+    `# Contratos: ${analysis.scan.projectName}`, "", `Generado: ${generatedAt}`,
+    `Commit: ${commit || "No disponible"}`, "", "## Rutas HTTP", ...(routes.length ? routes : ["- Ninguna detectada"]),
+    "", ...crossMapLines(analysis),
+    "", "## Variables de entorno", ...(env.length ? env : ["- Ninguna detectada"]),
+    "", "## Tablas SQL", ...(tables.length ? tables : ["- Ninguna detectada"]),
+    "", "## Alertas", ...(analysis.issues.length ? analysis.issues.map((item) => `- ${item.file}:${item.line}: ${item.msg}`) : ["- Sin alertas"])
+  ].join("\n");
+}
+
+// Exporta el mapa completo y el visor HTML interactivo.
 export async function exportMapBundle(analysis, { renderImages = true } = {}) {
-  const { rootDir, projectName, stack, treeText } = analysis.scan;
+  const { rootDir, projectName } = analysis.scan;
   const mapDir = path.join(rootDir, "map");
   const modDir = path.join(mapDir, "modulos");
   const generatedAt = new Date().toISOString();
-  let commitHash = "";
-  try {
-    commitHash = execSync("git rev-parse --short=12 HEAD", {
-      cwd: rootDir,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"]
-    }).trim();
-  } catch {
-    // El proyecto puede no tener repositorio o commits todavía.
-  }
-  const metadata = { generatedAt, commitHash };
-
-  fs.rmSync(modDir, { recursive: true, force: true });
+  const commitHash = readCommit(rootDir);
   fs.mkdirSync(modDir, { recursive: true });
-
-  const flowCode = buildFlowDiagram(analysis);
-  const mindmapCode = buildMindmapDiagram(analysis);
-  const erCode = buildErDiagram(analysis);
-  const moduleDiagrams = buildModuleDiagrams(analysis);
-
-  const viewerItems = [
-    { title: "01. Flujo General", code: flowCode },
-    { title: "02. Mapa Mental", code: mindmapCode }
-  ];
-  if (erCode) viewerItems.push({ title: "03. Base de Datos (ER)", code: erCode });
-  for (const mod of moduleDiagrams) {
-    viewerItems.push({ title: `Módulo: ${mod.dir}`, code: mod.code });
-  }
-
-  const tasks = [
-    { label: "01_flujo_general", base: path.join(mapDir, "01_flujo_general"), code: flowCode },
-    { label: "02_mapa_mental", base: path.join(mapDir, "02_mapa_mental"), code: mindmapCode },
-    ...(erCode ? [{ label: "03_base_datos", base: path.join(mapDir, "03_base_datos"), code: erCode }] : []),
-    ...moduleDiagrams.map((m) => ({ label: `modulos/${m.slug}`, base: path.join(modDir, m.slug), code: m.code }))
-  ];
-
-  const results = await Promise.all(
-    tasks.map(async (t) => ({ ...t, res: await saveVisual(t.base, t.code, renderImages) }))
-  );
-
-  fs.writeFileSync(path.join(mapDir, "visor.html"), buildHtmlViewer(projectName, viewerItems, metadata), "utf8");
-
-  const fileTable = [...analysis.codeFiles.values()]
-    .map((f) => `| \`${f.relPath}\` | ${f.role} | ${f.lines} | ${f.exports.slice(0, 4).join(", ") || "—"} |`)
-    .join("\n");
-
-  const arquitecturaMd = [
-    `# Arquitectura del Proyecto: ${projectName}`,
-    "",
-    `**Generado:** ${generatedAt}`,
-    `**Commit:** ${commitHash || "No disponible"}`,
-    "",
-    `**Dependencias clave:** ${stack.dependencies.join(", ") || "Ninguna detectada"}`,
-    "",
-    "## Árbol completo de archivos",
-    "```text",
-    treeText,
-    "```",
-    "",
-    "## Inventario de módulos",
-    "| Archivo | Rol | Líneas | Exports principales |",
-    "| :--- | :--- | ---: | :--- |",
-    fileTable,
-    "",
-    "## Diagrama de flujo general",
-    "```mermaid",
-    flowCode,
-    "```",
-    ...(erCode ? ["", "## Diagrama Base de Datos", "```mermaid", erCode, "```"] : [])
-  ].join("\n");
-
-  fs.writeFileSync(path.join(mapDir, "ARQUITECTURA.md"), arquitecturaMd + "\n", "utf8");
-
-  // CONTRATOS.md enriquecido: Backend + Cruce Frontend<->Backend + Env + SQL
-  const routesList = [...analysis.codeFiles.values()]
-    .filter((f) => f.routeDetails.length)
-    .map((f) =>
-      `### \`${f.relPath}\`\n` +
-      f.routeDetails
-        .map((r) => `- \`${r.method} ${r.normalizedPath}\` (L${r.line}${r.dynamic ? `, regex: \`${r.rawPath}\`` : ""})`)
-        .join("\n")
-    )
-    .join("\n\n");
-
-  const { matched, orphanFrontend, unusedBackend } = analysis.apiCrossMap;
-  const crossLines = [];
-  if (matched.length || orphanFrontend.length) {
-    crossLines.push("| Estado | Llamada Frontend | Ruta Backend |", "| :--- | :--- | :--- |");
-    for (const m of matched) {
-      const tag = m.methodMismatch ? "🟡 Método distinto" : "🟢 OK";
-      crossLines.push(
-        `| ${tag} | \`${m.call.method} ${m.call.normalizedPath}\` (\`${m.call.file}:${m.call.line}\`) | \`${m.route.method} ${m.route.normalizedPath}\` (\`${m.route.file}:${m.route.line}\`) |`
-      );
-    }
-    for (const o of orphanFrontend) {
-      crossLines.push(
-        `| 🔴 Sin backend | \`${o.method} ${o.normalizedPath}\` (\`${o.file}:${o.line}\`) | _No detectada_ |`
-      );
-    }
-  } else {
-    crossLines.push("_No se detectaron llamadas HTTP desde frontend._");
-  }
-
-  if (unusedBackend.length) {
-    crossLines.push(
-      "",
-      "**Rutas backend sin llamada detectada desde frontend** _(pueden ser webhooks, healthchecks o bots)_:",
-      ...unusedBackend.map((r) => `- 🟡 \`${r.method} ${r.normalizedPath}\` (\`${r.file}:${r.line}\`)`)
-    );
-  }
-
-  const { envAudit } = analysis;
-  const envLines = [];
-  if (envAudit.used.length) {
-    envLines.push(`**Archivos plantilla detectados:** ${envAudit.exampleFiles.join(", ") || "Ninguno (`.env.example` no encontrado)"}`, "");
-    if (envAudit.missingInExample.length) {
-      envLines.push(
-        "**🔴 Faltan en `.env.example`:**",
-        ...envAudit.missingInExample.map((v) => {
-          const ref = envAudit.used.find((u) => u.name === v)?.refs[0];
-          return `- \`${v}\` (usada en \`${ref?.file}:${ref?.line}\`)`;
-        }),
-        ""
-      );
-    }
-    envLines.push(
-      "**Variables usadas en el código:**",
-      ...envAudit.used.map((u) => `- \`${u.name}\` (${u.refs.length} ref: \`${u.refs[0].file}:${u.refs[0].line}\`)`)
-    );
-  } else {
-    envLines.push("_No se detectaron referencias a `process.env` o `import.meta.env`._");
-  }
-
-  const sqlList = analysis.tables
-    .map((t) => `### Tabla \`${t.name}\` (${t.file})\n` +
-      t.columns.map((c) => `- \`${c.name}\` (${c.type}${c.isPk ? ", PK" : ""}${c.isFk ? ", FK" : ""})`).join("\n"))
-    .join("\n\n");
-
-  const contratosMd = [
-    `# Contratos Técnicos: ${projectName}`,
-    "",
-    `**Generado:** ${generatedAt}`,
-    `**Commit:** ${commitHash || "No disponible"}`,
-    "",
-    "## Endpoints / Rutas HTTP (Backend)",
-    routesList || "_No se detectaron rutas HTTP explícitas._",
-    "",
-    "## Cruce Frontend ↔ Backend",
-    ...crossLines,
-    "",
-    "## Auditoría de Variables de Entorno",
-    ...envLines,
-    "",
-    "## Tablas SQL",
-    sqlList || "_No se encontraron archivos `.sql`._"
-  ].join("\n");
-
-  fs.writeFileSync(path.join(mapDir, "CONTRATOS.md"), contratosMd + "\n", "utf8");
-
-  return { mapDir, results };
+  const { tasks, diagrams, flow, er } = createDiagramTasks(analysis, mapDir, modDir);
+  const results = await Promise.all(tasks.map(async (task) => ({
+    ...task, res: await saveVisual(task.base, task.code, renderImages)
+  })));
+  const details = [...analysis.codeFiles.values()].map((info) => ({
+    ...info, callers: analysis.reverseDeps.get(info.relPath) ?? [],
+    health: analysis.issues.filter((item) => item.file === info.relPath).length ? "Con alertas" : "Saludable"
+  }));
+  fs.writeFileSync(path.join(mapDir, "visor.html"), buildHtmlViewer(projectName, diagrams, { generatedAt, commitHash }, details));
+  fs.writeFileSync(path.join(mapDir, "ARQUITECTURA.md"), `${architectureDocument(analysis, flow, commitHash, generatedAt)}\n`);
+  fs.writeFileSync(path.join(mapDir, "CONTRATOS.md"), `${contractDocument(analysis, commitHash, generatedAt)}\n`);
+  return { mapDir, results, hasEr: Boolean(er) };
 }
 
-export function exportImpactReport(analysis, targetArg) {
-  const { rootDir, files } = analysis.scan;
-  const rel = targetArg.replace(/\\/g, "/").replace(/^\.\//, "");
+// === BLOQUE 2: Impacto y salud ===
+// Escribe imports, callers, efectos y contenido del archivo solicitado.
+export function exportImpactReport(analysis, target) {
+  const rel = target.replace(/\\/g, "/").replace(/^\.\//, "");
   const info = analysis.codeFiles.get(rel);
-  const rawFile = files.find((f) => f.relPath === rel);
-
-  if (!info || !rawFile) {
-    throw new Error(`No encontré el archivo de código: ${rel}`);
-  }
-
-  const callers = analysis.reverseDeps.get(rel) || [];
-  let gitDiff = "";
-  try {
-    gitDiff = execSync(`git diff -- "${rel}"`, { cwd: rootDir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-  } catch {
-    gitDiff = "";
-  }
-
-  const mapDir = path.join(rootDir, "map");
-  fs.mkdirSync(mapDir, { recursive: true });
-  const outName = `IMPACTO_${path.basename(rel).replace(/[^a-zA-Z0-9]/g, "_")}.md`;
-  const outPath = path.join(mapDir, outName);
-
-  const md = [
-    `# Reporte de Impacto para Copilot/IA: \`${rel}\``,
-    "",
-    `- **Rol:** ${info.role}`,
-    `- **Líneas:** ${info.lines}`,
-    `- **Exports:** ${info.exports.join(", ") || "Ninguno"}`,
-    `- **Rutas HTTP:** ${info.routes.join(", ") || "Ninguna"}`,
-    "",
-    "## Quién depende de este archivo (NO romper estos callers)",
-    callers.length ? callers.map((c) => `- \`${c.from}\` (línea ${c.line})`).join("\n") : "- Ningún archivo interno lo importa directamente.",
-    "",
-    "## Qué importa este archivo",
-    info.imports.length ? info.imports.map((i) => `- \`${i.to}\` (línea ${i.line})`).join("\n") : "- Sin imports internos.",
-    "",
-    ...(gitDiff ? ["## Git diff actual", "```diff", gitDiff, "```", ""] : []),
-    "## Código fuente completo",
-    "```js",
-    rawFile.content,
-    "```"
+  const file = analysis.scan.files.find((item) => item.relPath === rel && item.isPackable && !item.isSecretEnv);
+  if (!info || !file) throw new Error(`No encontré el archivo de código seguro: ${rel}`);
+  const callers = analysis.reverseDeps.get(rel) ?? [];
+  const body = [
+    `# Impacto: \`${rel}\``, "", `- Rol: ${info.role}`, `- Imports: ${info.imports.map((item) => item.to).join(", ") || "ninguno"}`,
+    `- Efectos: ${info.effects.join(", ") || "ninguno detectado"}`,
+    `- Callers: ${callers.map((item) => item.from).join(", ") || "ninguno"}`,
+    "", "## Código", "```", file.content, "```"
   ].join("\n");
-
-  fs.writeFileSync(outPath, md + "\n", "utf8");
+  const outPath = path.join(analysis.scan.rootDir, "map", `IMPACTO_${path.basename(rel)}.md`);
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  fs.writeFileSync(outPath, `${body}\n`);
   return { outPath, info, callers };
 }
 
+// Calcula una nota de salud reproducible y lista las razones que la reducen.
+export function buildDoctorReport(analysis) {
+  let score = 100;
+  const findings = analysis.issues.map((item) => ({ ...item }));
+  for (const issue of findings) {
+    if (/secreto/i.test(issue.msg)) score -= 25;
+    else if (/circular|ciclo/i.test(issue.msg)) score -= 20;
+    else if (issue.severity === "error") score -= 15;
+    else if (/función muy larga/i.test(issue.msg)) score -= 3;
+    else if (/complejidad alta/i.test(issue.msg)) score -= 4;
+    else score -= 2;
+  }
+  return { score: Math.max(0, score), status: score >= 85 ? "saludable" : score >= 60 ? "atención" : "riesgo", findings };
+}
+
+// Produce el resumen humano o JSON sin decorar para integraciones.
+export function formatDoctor(analysis, json = false) {
+  const report = buildDoctorReport(analysis);
+  if (json) return JSON.stringify(report, null, 2);
+  const color = report.score >= 85 ? pc.green : report.score >= 60 ? pc.yellow : pc.red;
+  return `${color(`Salud Escarabajo: ${report.score}/100 (${report.status})`)}\nHallazgos: ${report.findings.length}`;
+}
+
+// Presenta hallazgos de auditoría con ubicación y nivel en la terminal.
 export function formatAudit(analysis) {
-  if (!analysis.issues.length) {
-    return pc.green("✓ Auditoría limpia: sin imports rotos, secretos, rutas huérfanas, env faltantes ni catch vacíos.");
-  }
-  const lines = [pc.bold(`Hallazgos de auditoría (${analysis.issues.length}):`)];
-  for (const iss of analysis.issues) {
-    const tag = iss.severity === "error" ? pc.red("[ERROR]") : pc.yellow("[WARN] ");
-    lines.push(`${tag} ${pc.cyan(`${iss.file}:${iss.line}`)} — ${iss.msg}`);
-  }
-  return lines.join("\n");
+  if (!analysis.issues.length) return pc.green("✓ Auditoría limpia: sin imports rotos, secretos, ciclos, ni alertas de calidad.");
+  return [
+    pc.bold(`Hallazgos de auditoría (${analysis.issues.length}):`),
+    ...analysis.issues.map((issue) => `${issue.severity === "error" ? pc.red("[ERROR]") : pc.yellow("[WARN] ")} ${pc.cyan(`${issue.file}:${issue.line}`)} — ${issue.msg}`)
+  ].join("\n");
 }

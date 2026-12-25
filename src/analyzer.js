@@ -1,6 +1,9 @@
+// === BLOQUE 1: Herramientas de lectura estática (sin ejecutar el proyecto) ===
+// Este módulo lee JavaScript/TypeScript como árbol y conecta sus referencias.
 import path from "node:path";
 import { parse } from "@babel/parser";
 import traverseModule from "@babel/traverse";
+import { extractPolyglotFallback } from "./polyglot.js";
 
 const traverse = traverseModule.default ?? traverseModule;
 const RESOLVE_EXTS = [
@@ -9,494 +12,448 @@ const RESOLVE_EXTS = [
 ];
 const SECRET_REGEX = /\b(sk-[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|ghp_[A-Za-z0-9]{20,})\b/;
 const HTTP_METHODS = new Set(["get", "post", "put", "patch", "delete", "options", "head"]);
-const CLIENT_OBJECTS = new Set(["axios", "api", "crmApi", "apiClient", "httpClient", "client", "ky", "got"]);
-const CLIENT_CALLEES = new Set(["fetch", "api", "crmApi", "apiFetch", "request", "fetchJson"]);
-const BUILTIN_ENV_VARS = new Set(["NODE_ENV", "MODE", "DEV", "PROD", "SSR", "BASE_URL", "TZ", "HOME", "PATH", "PWD"]);
-const NATIVE_PATH = String.raw`(?:pathname|req\.url|request\.url|url\.pathname)`;
+const ENV_BUILTINS = new Set(["NODE_ENV", "MODE", "DEV", "PROD", "SSR", "BASE_URL", "TZ", "HOME", "PATH", "PWD"]);
+const ENV_EXAMPLE = /^\.env\.(?:example|sample|template)$/i;
 
-function resolveInternalImport(fromRelPath, specifier, fileSet) {
+// Resuelve imports relativos e informa claramente los que no existen.
+function resolveInternalImport(from, specifier, fileSet) {
   if (!specifier?.startsWith(".")) return null;
-  const baseDir = path.posix.dirname(fromRelPath);
-  const raw = path.posix.normalize(path.posix.join(baseDir, specifier));
-  for (const ext of RESOLVE_EXTS) {
-    const candidate = raw + ext;
-    if (fileSet.has(candidate)) return candidate;
-  }
+  const raw = path.posix.normalize(path.posix.join(path.posix.dirname(from), specifier));
+  for (const extension of RESOLVE_EXTS) if (fileSet.has(raw + extension)) return raw + extension;
   return `ROTO:${raw}`;
 }
 
-function getParamNames(params = []) {
-  return params.map((param) => {
-    if (param.type === "Identifier") return param.name;
-    if (param.type === "AssignmentPattern" && param.left?.name) return `${param.left.name}=?`;
-    if (param.type === "ObjectPattern") return "{...}";
-    if (param.type === "RestElement" && param.argument?.name) return `...${param.argument.name}`;
-    return "arg";
-  });
+// Crea el registro común que usan la auditoría, el mentor y los diagramas.
+function createFileInfo(file) {
+  return {
+    relPath: file.relPath, dir: file.dir, lines: file.lines, imports: [], externalDeps: [],
+    exports: [], functions: [], symbols: [], routes: [], routeDetails: [], clientCalls: [],
+    envVars: [], effects: [], hasTypes: false, role: ""
+  };
 }
 
-function isLikelyFrontendFile(relPath) {
-  const p = relPath.toLowerCase();
-  return p.startsWith("web/") || p.startsWith("client/") || p.startsWith("frontend/") ||
-    p.endsWith(".tsx") || p.endsWith(".jsx");
-}
-
-export function normalizeEndpoint(raw) {
-  if (raw == null) return "";
-  let value = String(raw).trim();
-  if (!value) return "";
-
-  if (value.startsWith("/") && value.lastIndexOf("/") > 0) {
-    const closingSlash = value.lastIndexOf("/");
-    const flags = value.slice(closingSlash + 1);
-    if (/^[gimsuy]*$/.test(flags) && (value.slice(1, closingSlash).startsWith("^") || flags)) {
-      value = value.slice(1, closingSlash);
-    }
-  }
-
-  value = value.replace(/^\^/, "").replace(/\$$/, "").replace(/\\\//g, "/");
-  if (/^https?:\/\//i.test(value)) {
-    try {
-      value = new URL(value.replace(/\$\{[^}]+\}/g, "dynamic")).pathname;
-    } catch {
-      value = value.replace(/^https?:\/\/[^/]+/i, "");
-    }
-  } else {
-    const apiIndex = value.indexOf("/api/");
-    if (apiIndex > 0 && !value.startsWith("/")) value = value.slice(apiIndex);
-    if (value.startsWith("${") || value.startsWith(":param/")) {
-      const slash = value.indexOf("/");
-      if (slash !== -1) value = value.slice(slash);
-    }
-  }
-
-  value = value.split(/[?#]/, 1)[0]
-    .replace(/\$\{[^}]+\}/g, ":param")
-    .replace(/\((?:\?:)?[^)]+\)/g, ":param")
-    .replace(/\[[^\]]+\][+*?]?/g, ":param")
-    .replace(/\\[dDwWsS][+*?]?|\\?[.*+][+*?]?/g, ":param")
-    .replace(/:[A-Za-z0-9_]+/g, ":param")
-    .replace(/\/+/g, "/");
-  if (value.length > 1) value = value.replace(/\/$/, "");
-  return value.startsWith("/") ? value : "";
-}
-
-function extractUrlFromNode(node) {
-  if (!node) return null;
-  if (node.type === "StringLiteral") return node.value;
-  if (node.type === "TemplateLiteral") {
-    return node.quasis.reduce((out, quasi, index) => {
-      const expression = index < node.expressions.length ? ":param" : "";
-      return out + (quasi.value.cooked ?? quasi.value.raw ?? "") + expression;
-    }, "");
-  }
-  if (node.type === "BinaryExpression" && node.operator === "+") {
-    return `${extractUrlFromNode(node.left) ?? ""}${extractUrlFromNode(node.right) ?? ":param"}`;
+// Convierte expresiones de URL habituales a texto y marca los valores dinámicos.
+function readUrl(node) {
+  if (node?.type === "StringLiteral") return node.value;
+  if (node?.type === "TemplateLiteral") return node.quasis.map((part, index) =>
+    `${part.value.cooked ?? part.value.raw}${index < node.expressions.length ? ":param" : ""}`
+  ).join("");
+  if (node?.type === "BinaryExpression" && node.operator === "+") {
+    return `${readUrl(node.left) ?? ""}${readUrl(node.right) ?? ":param"}`;
   }
   return null;
 }
 
-function getPropertyName(node) {
-  return node?.computed ? node.property?.value : node?.property?.name;
+// Agrega una ruta detectada sin duplicar la misma ubicación.
+function addRoute(info, method, rawPath, line, dynamic = false) {
+  if (!rawPath?.startsWith("/")) return;
+  const route = { method, rawPath, normalizedPath: rawPath.replace(/:[\w]+/g, ":param"), line, dynamic };
+  if (info.routeDetails.some((item) => item.line === line && item.method === method)) return;
+  info.routeDetails.push(route);
+  info.routes.push(`${method} ${route.normalizedPath}`);
 }
 
-function extractMethodFromOptions(node) {
-  if (node?.type !== "ObjectExpression") return null;
-  const prop = node.properties.find((item) =>
-    item.type === "ObjectProperty" && (item.key?.name || item.key?.value) === "method"
-  );
-  return prop?.value?.type === "StringLiteral" ? prop.value.value.toUpperCase() : null;
+// Agrega una referencia a variable de entorno al archivo y al índice global.
+function addEnv(info, usage, file, name, line) {
+  if (!/^[A-Z][A-Z0-9_]*$/.test(String(name ?? ""))) return;
+  if (info.envVars.some((item) => item.name === name && item.line === line)) return;
+  info.envVars.push({ name, line });
+  info.effects.push("variables-env");
+  if (!usage.has(name)) usage.set(name, []);
+  usage.get(name).push({ file: file.relPath, line });
 }
 
-function inferMethodNearLine(lines, lineIndex) {
-  const snippet = lines.slice(Math.max(0, lineIndex - 3), Math.min(lines.length, lineIndex + 4)).join("\n");
-  const method = snippet.match(/(?:method|req\.method|request\.method)\s*={2,3}\s*['"`](GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD)['"`]/i);
-  return method?.[1].toUpperCase() ?? "HTTP";
+// === BLOQUE 2: Medición de complejidad por función ===
+// Cuenta decisiones de flujo y evita mezclar las funciones internas con la externa.
+function measureFunction(functionPath) {
+  let complexity = 1;
+  functionPath.traverse({
+    Function(inner) { inner.skip(); },
+    IfStatement() { complexity += 1; },
+    SwitchCase(branch) { if (branch.node.test) complexity += 1; },
+    ForStatement() { complexity += 1; },
+    ForInStatement() { complexity += 1; },
+    ForOfStatement() { complexity += 1; },
+    WhileStatement() { complexity += 1; },
+    DoWhileStatement() { complexity += 1; },
+    CatchClause() { complexity += 1; },
+    LogicalExpression(branch) {
+      if (branch.node.operator === "&&" || branch.node.operator === "||") complexity += 1;
+    },
+    ConditionalExpression() { complexity += 1; }
+  });
+  return complexity;
 }
 
-function parseEnvExample(files) {
-  const declared = new Set();
-  const exampleFiles = [];
-  for (const file of files) {
-    if (!file.isEnvExample || !file.content) continue;
-    exampleFiles.push(file.relPath);
-    for (const rawLine of file.content.split(/\r?\n/)) {
-      const match = rawLine.trim().match(/^(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=/);
-      if (match) declared.add(match[1]);
+// Describe una función: nombre, rango, tamaño y decisiones de control.
+function registerFunction(functionPath, file, info, issues) {
+  const node = functionPath.node;
+  const name = node.id?.name ?? functionPath.parentPath.node.id?.name ??
+    node.key?.name ?? `anónima L${node.loc?.start.line ?? 1}`;
+  const line = node.loc?.start.line ?? 1;
+  const endLine = node.loc?.end.line ?? line;
+  const length = endLine - line + 1;
+  const complexity = measureFunction(functionPath);
+  const details = { name, params: [], line, endLine, length, complexity };
+  info.functions.push(details);
+  if (length > 60) issues.push({ severity: "warn", file: file.relPath, line, msg: `Función muy larga (${length} líneas): ${name}()` });
+  if (complexity > 10) issues.push({ severity: "warn", file: file.relPath, line, msg: `Complejidad alta (${complexity}): ${name}()` });
+}
+
+// === BLOQUE 3: Recopilación de imports, declaraciones y efectos ===
+// Registra imports internos/externos; los imports rotos quedan como error de auditoría.
+function importVisitor(file, fileSet, info, issues) {
+  return (p) => {
+    const specifier = p.node.source.value;
+    const resolved = resolveInternalImport(file.relPath, specifier, fileSet);
+    if (resolved?.startsWith("ROTO:")) {
+      issues.push({ severity: "error", file: file.relPath, line: p.node.loc?.start.line ?? 1, msg: `Import interno roto: ${specifier}` });
+    } else if (resolved) {
+      info.imports.push({ to: resolved, line: p.node.loc?.start.line ?? 1, isTypeOnly: p.node.importKind === "type" });
+    } else {
+      info.externalDeps.push(specifier);
+      if (/^(?:node:)?(?:fs|fs\/promises)$/.test(specifier)) info.effects.push("disco/fs");
+      if (/^(?:pg|mysql2?|sqlite3|mongoose|prisma)$/.test(specifier)) info.effects.push("base-de-datos");
+      if (/^(?:http|https|node:http|node:https|axios|got|undici|node-fetch)$/.test(specifier)) info.effects.push("red/HTTP");
     }
-  }
-  return { declared, exampleFiles };
+  };
 }
 
-function parseSqlSchema(file) {
-  const tables = [];
-  const tableRegex = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z0-9_."]+)\s*\(([\s\S]*?)\)\s*;/gi;
-  for (const match of file.content.matchAll(tableRegex)) {
-    const name = match[1].replace(/["`]/g, "").split(".").pop();
-    const columns = [];
-    const relations = [];
-    for (const rawLine of match[2].split(/\r?\n/)) {
-      const line = rawLine.trim().replace(/,$/, "");
-      if (!line || line.startsWith("--") || /^(PRIMARY|UNIQUE|CHECK|CONSTRAINT|FOREIGN)/i.test(line)) continue;
-      const parts = line.split(/\s+/);
-      const columnName = parts[0]?.replace(/["`]/g, "");
-      if (!columnName) continue;
-      const type = (parts[1] || "TEXT").replace(/\(.*\)/, "").toUpperCase();
-      const reference = line.match(/REFERENCES\s+([a-zA-Z0-9_."]+)/i);
-      columns.push({ name: columnName, type, isPk: /PRIMARY\s+KEY/i.test(line), isFk: Boolean(reference) });
-      if (reference) {
-        relations.push({
-          from: name,
-          to: reference[1].replace(/["`]/g, "").split(".").pop(),
-          column: columnName
+// Recoge exports visibles sin alterar el nombre ni el contrato público.
+function exportVisitors(info) {
+  return {
+    ExportNamedDeclaration(p) {
+      const declaration = p.node.declaration;
+      if (declaration?.id?.name) info.exports.push(declaration.id.name);
+      for (const item of p.node.specifiers) info.exports.push(item.exported?.name ?? item.exported?.value);
+      if (/TSInterface|TSTypeAlias/.test(declaration?.type ?? "")) info.hasTypes = true;
+    },
+    ExportDefaultDeclaration(p) {
+      info.exports.push(`default:${p.node.declaration?.id?.name ?? "default"}`);
+    }
+  };
+}
+
+// Encuentra referencias a process.env e import.meta.env.
+function environmentVisitors(file, info, usage) {
+  return {
+    VariableDeclarator(p) {
+      const init = p.node.init;
+      if (p.node.id.type !== "ObjectPattern" || init?.type !== "MemberExpression" ||
+          init.object?.name !== "process" || (init.property?.name ?? init.property?.value) !== "env") return;
+      for (const property of p.node.id.properties) {
+        addEnv(info, usage, file, property.key?.name ?? property.key?.value, property.loc?.start.line ?? 1);
+      }
+    },
+    MemberExpression(p) {
+      const node = p.node;
+      if (node.object?.type === "MemberExpression" && node.object.object?.name === "process" &&
+          (node.object.property?.name ?? node.object.property?.value) === "env") {
+        addEnv(info, usage, file, node.property?.name ?? node.property?.value, node.loc?.start.line ?? 1);
+      }
+      if (node.object?.type === "MemberExpression" && node.object.object?.type === "MetaProperty" &&
+          (node.object.property?.name ?? node.object.property?.value) === "env") {
+        addEnv(info, usage, file, node.property?.name ?? node.property?.value, node.loc?.start.line ?? 1);
+      }
+    }
+  };
+}
+
+// Detecta red, disco y base de datos por el uso directo de sus interfaces conocidas.
+function effectVisitors(info) {
+  return {
+    CallExpression(p) {
+      const callee = p.node.callee;
+      const object = callee.object?.name ?? "";
+      const method = callee.property?.name ?? "";
+      if (callee.type === "Identifier" && /^(fetch|fetchJson)$/.test(callee.name)) info.effects.push("red/HTTP");
+      if (["fs", "readFile", "writeFile", "open", "unlink", "mkdir"].includes(object) ||
+          (object === "promises" && ["readFile", "writeFile"].includes(method))) info.effects.push("disco/fs");
+      if (["query", "execute", "connect", "transaction"].includes(method) &&
+          /^(?:db|pool|prisma|client|connection)$/.test(object)) info.effects.push("base-de-datos");
+    }
+  };
+}
+
+// Detecta endpoints sencillos y llamadas HTTP con rutas conocidas.
+function recordFetchCall(node, line, info) {
+  const raw = readUrl(node.arguments[0]);
+  if (!raw) return;
+  info.effects.push("red/HTTP");
+  if (raw.startsWith("/") || raw.includes("/api/")) {
+    info.clientCalls.push({ method: "GET", rawPath: raw, normalizedPath: raw.replace(/:[\w]+/g, ":param"), line });
+  }
+}
+
+// Clasifica una llamada sobre un objeto como request de cliente o ruta de servidor.
+function recordMemberCall(node, line, info, frontend) {
+  const method = String(node.callee.property?.name ?? "").toLowerCase();
+  const url = readUrl(node.arguments[0]);
+  if (HTTP_METHODS.has(method) && url) {
+    const client = frontend || ["axios", "api", "client", "httpClient", "ky"].includes(node.callee.object?.name);
+    if (client) info.effects.push("red/HTTP");
+    if (client && (url.startsWith("/") || url.includes("/api/"))) {
+      info.clientCalls.push({ method: method.toUpperCase(), rawPath: url, normalizedPath: url.replace(/:[\w]+/g, ":param"), line });
+    } else if (!client) addRoute(info, method.toUpperCase(), url, line, url.includes(":"));
+  }
+  if (/^(query|execute)$/.test(method)) info.effects.push("base-de-datos");
+}
+
+// Separa la lectura de nodos AST de la lógica de clasificación de endpoints.
+function routeVisitors(file, info) {
+  const frontend = /^(web|client|frontend)\//.test(file.relPath) || /\.(?:jsx|tsx)$/.test(file.relPath);
+  return { CallExpression(p) {
+    const callee = p.node.callee;
+    const line = p.node.loc?.start.line ?? 1;
+    if (callee.type === "Identifier" && /^(fetch|fetchJson)$/.test(callee.name)) return recordFetchCall(p.node, line, info);
+    if (callee.type === "MemberExpression") recordMemberCall(p.node, line, info, frontend);
+  } };
+}
+
+// Agrega firmas de tipos y símbolos principales que usa cirugia.
+function declarationVisitors(info) {
+  return {
+    TSInterfaceDeclaration(p) {
+      info.hasTypes = true;
+      info.symbols.push({ name: p.node.id.name, kind: "interface", startLine: p.node.loc.start.line, endLine: p.node.loc.end.line, exported: false });
+    },
+    TSTypeAliasDeclaration(p) {
+      info.hasTypes = true;
+      info.symbols.push({ name: p.node.id.name, kind: "type", startLine: p.node.loc.start.line, endLine: p.node.loc.end.line, exported: false });
+    },
+    ClassDeclaration(p) {
+      if (p.node.id) info.symbols.push({ name: p.node.id.name, kind: "class", startLine: p.node.loc.start.line, endLine: p.node.loc.end.line, exported: false });
+    },
+    CatchClause(p) {
+      if (!p.node.body.body.length) info._emptyCatchLines.push(p.node.loc?.start.line ?? 1);
+    },
+    Function(p) {
+      registerFunction(p, info._file, info, info._issues);
+      if (isTopLevelFunction(p)) {
+        const node = p.node;
+        info.symbols.push({
+          name: functionName(p), kind: "function", startLine: node.loc?.start.line ?? 1,
+          endLine: node.loc?.end.line ?? 1,
+          exported: p.parentPath.isExportNamedDeclaration() || p.parentPath.isExportDefaultDeclaration()
         });
       }
     }
-    tables.push({ name, file: file.relPath, columns, relations });
+  };
+}
+
+// Devuelve el nombre más útil disponible para declaración, variable o método.
+function functionName(functionPath) {
+  const node = functionPath.node;
+  return node.id?.name ?? functionPath.parentPath.node.id?.name ??
+    node.key?.name ?? `anónima L${node.loc?.start.line ?? 1}`;
+}
+
+// Limita los símbolos de cirugia a declaraciones visibles desde el módulo.
+function isTopLevelFunction(functionPath) {
+  const parent = functionPath.parentPath;
+  if (parent.isProgram() || parent.isExportNamedDeclaration() || parent.isExportDefaultDeclaration()) return true;
+  return parent.isVariableDeclarator() &&
+    (parent.parentPath.parentPath.isProgram() || parent.parentPath.parentPath.isExportNamedDeclaration());
+}
+
+// === BLOQUE 4: Análisis por archivo y relaciones del proyecto ===
+// Ejecuta los lectores sobre un archivo y convierte errores de sintaxis en alertas visibles.
+function analyzeCodeFile(file, fileSet, usage, issues) {
+  const info = createFileInfo(file);
+  info._file = file;
+  info._issues = issues;
+  info._emptyCatchLines = [];
+  if (SECRET_REGEX.test(file.content) && !ENV_EXAMPLE.test(path.posix.basename(file.relPath))) {
+    issues.push({ severity: "error", file: file.relPath, line: 1, msg: "Posible API Key o token secreto hardcodeado" });
+  }
+  try {
+    const ast = parse(file.content, { sourceType: "unambiguous", errorRecovery: true, plugins: ["typescript", "jsx", "decorators-legacy", "classProperties", "topLevelAwait"] });
+    traverse(ast, {
+      ImportDeclaration: importVisitor(file, fileSet, info, issues),
+      ...exportVisitors(info),
+      ...environmentVisitors(file, info, usage),
+      ...effectVisitors(info),
+      ...routeVisitors(file, info),
+      ...declarationVisitors(info)
+    });
+    addNativeRoutes(file, info);
+  } catch (error) {
+    issues.push({ severity: "warn", file: file.relPath, line: 1, msg: `No se pudo parsear AST: ${error.message.split("\n")[0]}` });
+  }
+  info.functions.sort((a, b) => a.line - b.line);
+  info.exports = [...new Set(info.exports.filter(Boolean))];
+  info.effects = [...new Set(info.effects)];
+  info.role = inferFileRole(info);
+  for (const line of info._emptyCatchLines) issues.push({ severity: "warn", file: file.relPath, line, msg: "Bloque catch vacío (oculta errores)" });
+  delete info._file;
+  delete info._issues;
+  delete info._emptyCatchLines;
+  return info;
+}
+
+// Lee rutas HTTP nativas que comparan directamente req.url con una ruta.
+function addNativeRoutes(file, info) {
+  file.content.split(/\r?\n/).forEach((text, index) => {
+    const match = text.match(/(?:pathname|req\.url|request\.url)\s*===?\s*['"`](\/[^'"`\s]+)['"`]/);
+    if (match) addRoute(info, "HTTP", match[1], index + 1);
+  });
+}
+
+// Asigna un rol sencillo usando señales del nombre, tipos, imports y endpoints.
+function inferFileRole(info) {
+  if (info.routes.length) return `Servidor/Rutas (${info.routes.length} endpoints)`;
+  if (/index\./i.test(info.relPath)) return "Punto de entrada";
+  if (info.relPath.includes("types") || info.hasTypes) return "Tipos / Contratos";
+  if (/\.(?:tsx|jsx)$/.test(info.relPath)) return "Interfaz Frontend";
+  return info.exports.length ? `Módulo (${info.exports.length} exports)` : "Archivo auxiliar";
+}
+
+// Lee declaraciones CREATE TABLE y sus columnas principales.
+function parseSqlFile(file) {
+  const tables = [];
+  for (const match of file.content.matchAll(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([\w."`]+)\s*\(([\s\S]*?)\)\s*;/gi)) {
+    const name = match[1].replace(/["`]/g, "").split(".").pop();
+    const columns = match[2].split(/\r?\n/).flatMap((line) => {
+      const clean = line.trim().replace(/,$/, "");
+      if (!clean || /^(?:PRIMARY|UNIQUE|CHECK|CONSTRAINT|FOREIGN)/i.test(clean)) return [];
+      const [column, type = "TEXT"] = clean.split(/\s+/);
+      return column ? [{ name: column.replace(/["`]/g, ""), type: type.toUpperCase(), isPk: /PRIMARY\s+KEY/i.test(clean), isFk: /REFERENCES/i.test(clean) }] : [];
+    });
+    tables.push({ name, file: file.relPath, columns, relations: [] });
   }
   return tables;
 }
 
-function inferRole(relPath, info) {
-  const p = relPath.toLowerCase();
-  if (info.routes.length) return `Servidor/Rutas (${info.routes.length} endpoints)`;
-  if (p.includes("index.")) return "Punto de entrada";
-  if (p.includes("schema.sql")) return "Esquema de base de datos";
-  if (p.includes("seed")) return "Carga inicial de datos (Seed)";
-  if (p.includes("pool") || p.includes("db/")) return "Acceso a datos / SQL";
-  if (p.includes("types") || p.endsWith(".d.ts")) return "Tipos / Contratos TS";
-  if (p.endsWith(".tsx") || p.endsWith(".jsx")) return "Interfaz Frontend (React)";
-  return info.exports.length ? `Módulo (${info.exports.length} exports)` : "Archivo auxiliar";
-}
-
-function endpointMatches(routePath, callPath) {
-  const routeParts = routePath.split("/");
-  const callParts = callPath.split("/");
-  return routeParts.length === callParts.length &&
-    routeParts.every((part, index) => part === ":param" ? Boolean(callParts[index]) : part === callParts[index]);
-}
-
-function buildApiCrossMap(codeFiles) {
-  const backendRoutes = [];
-  const frontendCalls = [];
-  for (const info of codeFiles.values()) {
-    backendRoutes.push(...info.routeDetails.map((route) => ({ ...route, file: info.relPath })));
-    frontendCalls.push(...info.clientCalls.map((call) => ({ ...call, file: info.relPath })));
+// Crea el índice inverso: cada módulo sabe qué archivos lo importan.
+function buildReverseDeps(codeFiles) {
+  const reverse = new Map();
+  for (const [from, info] of codeFiles) {
+    for (const imported of info.imports) {
+      if (!reverse.has(imported.to)) reverse.set(imported.to, []);
+      reverse.get(imported.to).push({ from, line: imported.line });
+    }
   }
+  return reverse;
+}
 
+// Compara llamadas del frontend con rutas del backend y marca las llamadas sin pareja.
+function buildApiCrossMap(codeFiles) {
+  const backendRoutes = [...codeFiles.values()].flatMap((info) =>
+    info.routeDetails.map((route) => ({ ...route, file: info.relPath }))
+  );
+  const frontendCalls = [...codeFiles.values()].flatMap((info) =>
+    info.clientCalls.map((call) => ({ ...call, file: info.relPath }))
+  );
   const matched = [];
   const orphanFrontend = [];
-  const matchedKeys = new Set();
+  const usedRoutes = new Set();
   for (const call of frontendCalls) {
-    const candidates = backendRoutes.filter((route) =>
-      endpointMatches(route.normalizedPath, call.normalizedPath) ||
-      (route.prefix && call.normalizedPath.startsWith(route.normalizedPath))
-    );
+    const candidates = backendRoutes.filter((route) => endpointsMatch(route.normalizedPath, call.normalizedPath));
+    const exact = candidates.find((route) => route.method === call.method || route.method === "HTTP");
     if (!candidates.length) {
       orphanFrontend.push(call);
       continue;
     }
-    const exactMethod = candidates.find((route) =>
-      route.method === call.method || route.method === "HTTP" || call.method === "HTTP"
-    );
-    const route = exactMethod ?? candidates[0];
-    matchedKeys.add(`${route.file}:${route.line}:${route.normalizedPath}`);
-    matched.push({ call, route, methodMismatch: !exactMethod });
+    const route = exact ?? candidates[0];
+    usedRoutes.add(`${route.file}:${route.line}`);
+    matched.push({ call, route, methodMismatch: !exact });
   }
-  const unusedBackend = backendRoutes.filter((route) =>
-    !matchedKeys.has(`${route.file}:${route.line}:${route.normalizedPath}`)
-  );
+  const unusedBackend = backendRoutes.filter((route) => !usedRoutes.has(`${route.file}:${route.line}`));
   return { backendRoutes, frontendCalls, matched, orphanFrontend, unusedBackend };
 }
 
+// Compara segmentos de ruta permitiendo parámetros como :id.
+function endpointsMatch(routePath, callPath) {
+  const route = routePath.split("/");
+  const call = callPath.split("/");
+  return route.length === call.length && route.every((part, index) =>
+    part === ":param" || part === call[index]
+  );
+}
+
+// Devuelve un ciclo una sola vez usando el camino activo de la búsqueda en profundidad.
+function findCycles(codeFiles) {
+  const completed = new Set();
+  const active = [];
+  const cycles = new Set();
+  function visit(file) {
+    const at = active.indexOf(file);
+    if (at >= 0) {
+      const cycle = [...active.slice(at), file];
+      const core = cycle.slice(0, -1);
+      const canonical = [...core].sort().join("|");
+      cycles.add(`${canonical}: ${cycle.join(" -> ")}`);
+      return;
+    }
+    if (completed.has(file)) return;
+    active.push(file);
+    for (const item of codeFiles.get(file)?.imports ?? []) if (codeFiles.has(item.to)) visit(item.to);
+    active.pop();
+    completed.add(file);
+  }
+  for (const file of codeFiles.keys()) visit(file);
+  return [...cycles];
+}
+
+// Compara variables usadas con las declaradas en archivos .env.example seguros.
+function buildEnvAudit(scan, usage, issues) {
+  const declared = new Set();
+  const exampleFiles = [];
+  for (const file of scan.files) {
+    if (!ENV_EXAMPLE.test(path.posix.basename(file.relPath))) continue;
+    exampleFiles.push(file.relPath);
+    for (const line of file.content.split(/\r?\n/)) {
+      const name = line.trim().match(/^(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=/)?.[1];
+      if (name) declared.add(name);
+    }
+  }
+  const names = [...usage.keys()].sort();
+  const missingInExample = names.filter((name) => !ENV_BUILTINS.has(name) && !declared.has(name));
+  if (exampleFiles.length) for (const name of missingInExample) {
+    const ref = usage.get(name)?.[0];
+    issues.push({ severity: "warn", file: ref?.file ?? exampleFiles[0], line: ref?.line ?? 1, msg: `Variable de entorno ${name} usada en código pero ausente en ${exampleFiles[0]}` });
+  }
+  return {
+    exampleFiles, used: names.map((name) => ({ name, refs: usage.get(name) ?? [] })),
+    declared: [...declared].sort(), missingInExample,
+    unusedInExample: [...declared].filter((name) => !usage.has(name)).sort()
+  };
+}
+
+// === BLOQUE 5: API pública del analizador ===
+// Recibe el inventario del escáner y devuelve imports, riesgos y métricas reutilizables.
 export function analyzeProject(scan) {
   const fileSet = new Set(scan.files.map((file) => file.relPath));
   const codeFiles = new Map();
-  const reverseDeps = new Map();
-  const envUsageMap = new Map();
+  const usage = new Map();
+  const issues = [...(scan.scanWarnings ?? []).map((msg) => ({ severity: "warn", file: "package.json", line: 1, msg }))];
   const tables = [];
-  const issues = [];
-
   for (const file of scan.files) {
-    if (file.isSql) {
-      tables.push(...parseSqlSchema(file));
-      continue;
-    }
-    if (!file.isCode) continue;
-    if (SECRET_REGEX.test(file.content) && !file.relPath.endsWith(".example")) {
-      issues.push({ severity: "error", file: file.relPath, line: 1, msg: "Posible API Key o token secreto hardcodeado" });
-    }
-
-    const frontendFile = isLikelyFrontendFile(file.relPath);
-    const info = {
-      relPath: file.relPath, dir: file.dir, lines: file.lines, imports: [], externalDeps: [],
-      exports: [], functions: [], symbols: [], routes: [], routeDetails: [], clientCalls: [],
-      envVars: [], hasTypes: false, role: ""
-    };
-    const addRoute = (method, rawPath, line, { dynamic = false, prefix = false } = {}) => {
-      const normalizedPath = normalizeEndpoint(rawPath);
-      if (!normalizedPath) return;
-      if (!info.routeDetails.some((route) =>
-        route.method === method && route.normalizedPath === normalizedPath && route.line === line
-      )) {
-        info.routeDetails.push({ method, rawPath, normalizedPath, line, dynamic, prefix });
+    if (file.isSql) tables.push(...parseSqlFile(file));
+    if (file.isCode) codeFiles.set(file.relPath, analyzeCodeFile(file, fileSet, usage, issues));
+    else if (/\.(?:py|cs|java)$/i.test(file.relPath)) {
+      const signatures = extractPolyglotFallback(file.content, file.relPath);
+      if (signatures.length) {
+        const info = createFileInfo(file);
+        info.symbols = signatures.map((item) => ({
+          name: item.name, kind: item.kind, startLine: item.line, endLine: item.line, exported: false
+        }));
+        info.functions = signatures.filter((item) => item.kind === "función").map((item) => ({
+          name: item.name, params: [], line: item.line, endLine: item.line, length: 1, complexity: 1
+        }));
+        info.role = "Módulo de " + path.extname(file.relPath).slice(1);
+        codeFiles.set(file.relPath, info);
       }
-      const label = `${method} ${dynamic ? normalizedPath : rawPath}${dynamic ? " (regex)" : prefix ? "*" : ""}`;
-      if (!info.routes.includes(label)) info.routes.push(label);
-    };
-    const addClientCall = (method, rawPath, line) => {
-      const normalizedPath = normalizeEndpoint(rawPath);
-      if (!normalizedPath || (!normalizedPath.startsWith("/api") && !rawPath.startsWith("/"))) return;
-      if (!info.clientCalls.some((call) =>
-        call.method === method && call.normalizedPath === normalizedPath && call.line === line
-      )) info.clientCalls.push({ method, rawPath, normalizedPath, line });
-    };
-    const addEnvVar = (name, line) => {
-      if (typeof name !== "string" || !/^[A-Z0-9_]+$/.test(name)) return;
-      if (!info.envVars.some((entry) => entry.name === name && entry.line === line)) {
-        info.envVars.push({ name, line });
-        if (!envUsageMap.has(name)) envUsageMap.set(name, []);
-        envUsageMap.get(name).push({ file: file.relPath, line });
-      }
-    };
-    const addSymbol = (symbol) => {
-      if (symbol.name && symbol.startLine && !info.symbols.some((item) =>
-        item.name === symbol.name && item.startLine === symbol.startLine
-      )) info.symbols.push(symbol);
-    };
-
-    try {
-      const ast = parse(file.content, {
-        sourceType: "unambiguous",
-        errorRecovery: true,
-        plugins: ["typescript", "jsx", "decorators-legacy", "classProperties", "topLevelAwait"]
-      });
-      traverse(ast, {
-        ImportDeclaration(p) {
-          const specifier = p.node.source.value;
-          const resolved = resolveInternalImport(file.relPath, specifier, fileSet);
-          if (resolved?.startsWith("ROTO:")) {
-            issues.push({ severity: "error", file: file.relPath, line: p.node.loc?.start.line ?? 1, msg: `Import interno roto: ${specifier}` });
-          } else if (resolved) {
-            info.imports.push({
-              to: resolved,
-              line: p.node.loc?.start.line ?? 1,
-              isTypeOnly: p.node.importKind === "type" ||
-                (p.node.specifiers.length > 0 && p.node.specifiers.every((item) => item.importKind === "type"))
-            });
-          } else info.externalDeps.push(specifier);
-        },
-        ExportNamedDeclaration(p) {
-          const declaration = p.node.declaration;
-          if (declaration?.id?.name) {
-            const kind = declaration.type === "FunctionDeclaration" ? "function " :
-              declaration.type === "ClassDeclaration" ? "class " :
-                declaration.type === "TSInterfaceDeclaration" ? "interface " :
-                  declaration.type === "TSTypeAliasDeclaration" ? "type " : "";
-            info.exports.push(`${kind}${declaration.id.name}`);
-            if (kind === "interface " || kind === "type ") info.hasTypes = true;
-          }
-          if (declaration?.type === "VariableDeclaration") {
-            for (const item of declaration.declarations) {
-              if (item.id.type === "Identifier") info.exports.push(item.id.name);
-            }
-          }
-          for (const specifier of p.node.specifiers) {
-            const name = specifier.exported?.name ?? specifier.exported?.value;
-            if (name) info.exports.push(name);
-          }
-        },
-        ExportDefaultDeclaration(p) {
-          info.exports.push(`default:${p.node.declaration?.id?.name ?? "default"}`);
-        },
-        FunctionDeclaration(p) {
-          if (!p.parentPath.isProgram() && !p.parentPath.isExportNamedDeclaration() &&
-              !p.parentPath.isExportDefaultDeclaration()) return;
-          if (!p.node.id?.name) return;
-          const startLine = p.node.loc?.start.line ?? 1;
-          const endLine = p.node.loc?.end.line ?? startLine;
-          const params = getParamNames(p.node.params);
-          const exported = p.parentPath.isExportNamedDeclaration() || p.parentPath.isExportDefaultDeclaration();
-          const length = endLine - startLine + 1;
-          info.functions.push({ name: p.node.id.name, params, line: startLine, endLine, length });
-          addSymbol({ name: p.node.id.name, kind: "function", startLine, endLine, exported, params });
-          if (length > 90) issues.push({
-            severity: "warn", file: file.relPath, line: startLine,
-            msg: `Función muy larga (${length} líneas): ${p.node.id.name}()`
-          });
-        },
-        ClassDeclaration(p) {
-          if (!p.parentPath.isProgram() && !p.parentPath.isExportNamedDeclaration() &&
-              !p.parentPath.isExportDefaultDeclaration()) return;
-          if (!p.node.id?.name) return;
-          addSymbol({
-            name: p.node.id.name, kind: "class", startLine: p.node.loc?.start.line ?? 1,
-            endLine: p.node.loc?.end.line ?? 1,
-            exported: p.parentPath.isExportNamedDeclaration() || p.parentPath.isExportDefaultDeclaration(),
-            params: []
-          });
-        },
-        TSInterfaceDeclaration(p) {
-          if (!p.parentPath.isProgram() && !p.parentPath.isExportNamedDeclaration()) return;
-          info.hasTypes = true;
-          addSymbol({
-            name: p.node.id.name, kind: "interface", startLine: p.node.loc?.start.line ?? 1,
-            endLine: p.node.loc?.end.line ?? 1, exported: p.parentPath.isExportNamedDeclaration(), params: []
-          });
-        },
-        TSTypeAliasDeclaration(p) {
-          if (!p.parentPath.isProgram() && !p.parentPath.isExportNamedDeclaration()) return;
-          info.hasTypes = true;
-          addSymbol({
-            name: p.node.id.name, kind: "type", startLine: p.node.loc?.start.line ?? 1,
-            endLine: p.node.loc?.end.line ?? 1, exported: p.parentPath.isExportNamedDeclaration(), params: []
-          });
-        },
-        VariableDeclarator(p) {
-          const init = p.node.init;
-          const id = p.node.id;
-          const parentDeclaration = p.parentPath.parentPath;
-          const isTopLevel = parentDeclaration?.isProgram() || parentDeclaration?.isExportNamedDeclaration();
-          if (id.type === "ObjectPattern" && init?.type === "MemberExpression" &&
-              init.object?.name === "process" && getPropertyName(init) === "env") {
-            for (const property of id.properties) {
-              const name = property.key?.name ?? property.key?.value;
-              addEnvVar(name, property.loc?.start.line ?? p.node.loc?.start.line ?? 1);
-            }
-          }
-          if (isTopLevel && id.type === "Identifier" &&
-              (init?.type === "ArrowFunctionExpression" || init?.type === "FunctionExpression")) {
-            const startLine = p.node.loc?.start.line ?? 1;
-            const endLine = p.node.loc?.end.line ?? startLine;
-            const params = getParamNames(init.params);
-            const exported = parentDeclaration.isExportNamedDeclaration();
-            const kind = init.type === "ArrowFunctionExpression" ? "arrow function" : "function";
-            addSymbol({ name: id.name, kind, startLine, endLine, exported, params });
-            info.functions.push({ name: id.name, params, line: startLine, endLine, length: endLine - startLine + 1 });
-          }
-        },
-        MemberExpression(p) {
-          const node = p.node;
-          const propName = getPropertyName(node);
-          const object = node.object;
-          if (object?.type === "MemberExpression" &&
-              object.object?.name === "process" && getPropertyName(object) === "env") {
-            addEnvVar(propName, node.loc?.start.line ?? 1);
-          } else if (object?.type === "MemberExpression" &&
-              object.object?.type === "MetaProperty" && getPropertyName(object) === "env") {
-            addEnvVar(propName, node.loc?.start.line ?? 1);
-          }
-        },
-        CatchClause(p) {
-          if (p.node.body.body.length === 0) {
-            issues.push({ severity: "warn", file: file.relPath, line: p.node.loc?.start.line ?? 1, msg: "Bloque catch vacío (oculta errores)" });
-          }
-        },
-        CallExpression(p) {
-          const callee = p.node.callee;
-          const line = p.node.loc?.start.line ?? 1;
-          if (callee.type === "Identifier" && CLIENT_CALLEES.has(callee.name)) {
-            const rawUrl = extractUrlFromNode(p.node.arguments[0]);
-            if (rawUrl) addClientCall(
-              extractMethodFromOptions(p.node.arguments[1]) ?? (p.node.arguments[1] ? "HTTP" : "GET"),
-              rawUrl,
-              line
-            );
-            return;
-          }
-          if (callee.type !== "MemberExpression") return;
-          const methodName = String(getPropertyName(callee) ?? "").toLowerCase();
-          const objectName = callee.object?.name ?? getPropertyName(callee.object) ?? "";
-          if (methodName === "route" && p.node.arguments[0]?.type === "ObjectExpression") {
-            const config = p.node.arguments[0];
-            const getValue = (names) => config.properties.find((item) =>
-              item.type === "ObjectProperty" && names.includes(item.key?.name ?? item.key?.value)
-            )?.value;
-            const url = extractUrlFromNode(getValue(["url", "path"]));
-            const methodValue = getValue(["method", "methods"]);
-            const methods = methodValue?.type === "StringLiteral" ? [methodValue.value.toUpperCase()] :
-              methodValue?.type === "ArrayExpression" ? methodValue.elements.map((item) => item?.value?.toUpperCase()).filter(Boolean) :
-                ["HTTP"];
-            if (url) for (const method of methods) addRoute(method, url, line, { dynamic: url.includes(":") || url.includes("${") });
-            return;
-          }
-          if (!HTTP_METHODS.has(methodName)) return;
-          const rawUrl = extractUrlFromNode(p.node.arguments[0]);
-          if (!rawUrl) return;
-          const isClient = frontendFile || CLIENT_OBJECTS.has(objectName);
-          if (isClient) addClientCall(methodName.toUpperCase(), rawUrl, line);
-          else if (rawUrl.startsWith("/")) addRoute(methodName.toUpperCase(), rawUrl, line, { dynamic: /[:*{]/.test(rawUrl) });
-        }
-      });
-
-      const contentLines = file.content.split(/\r?\n/);
-      contentLines.forEach((text, index) => {
-        const line = index + 1;
-        const method = inferMethodNearLine(contentLines, index);
-        for (const match of text.matchAll(new RegExp(`${NATIVE_PATH}\\s*===?\\s*['"\x60](\\/[^'"\x60\\s]+)['"\x60]`, "g"))) {
-          addRoute(method, match[1], line);
-        }
-        for (const match of text.matchAll(new RegExp(`${NATIVE_PATH}\\.startsWith\\(\\s*['"\x60](\\/[^'"\x60\\s]+)['"\x60]\\s*\\)`, "g"))) {
-          addRoute(method, match[1], line, { prefix: true });
-        }
-        const regexLiteral = String.raw`\/(?:\\.|[^\/\n])*\/[gimsuy]*`;
-        for (const match of text.matchAll(new RegExp(`${NATIVE_PATH}\\.match\\(\\s*(${regexLiteral})\\s*\\)`, "g"))) {
-          addRoute(method, match[1], line, { dynamic: true });
-        }
-        for (const match of text.matchAll(new RegExp(`(${regexLiteral})\\.test\\(\\s*${NATIVE_PATH}\\s*\\)`, "g"))) {
-          addRoute(method, match[1], line, { dynamic: true });
-        }
-      });
-    } catch (error) {
-      issues.push({
-        severity: "warn", file: file.relPath, line: 1,
-        msg: `No se pudo parsear AST: ${error.message.split("\n")[0]}`
-      });
-    }
-
-    info.exports = [...new Set(info.exports)];
-    info.imports = [...new Map(info.imports.map((item) => [item.to, item])).values()];
-    info.symbols.sort((a, b) => a.startLine - b.startLine);
-    info.role = inferRole(file.relPath, info);
-    codeFiles.set(file.relPath, info);
-  }
-
-  for (const [fromPath, info] of codeFiles) {
-    for (const imported of info.imports) {
-      if (!reverseDeps.has(imported.to)) reverseDeps.set(imported.to, []);
-      reverseDeps.get(imported.to).push({ from: fromPath, line: imported.line });
     }
   }
-
-  const { declared, exampleFiles } = parseEnvExample(scan.files);
-  const usedEnvNames = [...envUsageMap.keys()].sort();
-  const missingInExample = usedEnvNames.filter((name) =>
-    !BUILTIN_ENV_VARS.has(name) && !declared.has(name)
-  );
-  const unusedInExample = [...declared].filter((name) => !envUsageMap.has(name)).sort();
-  if (exampleFiles.length) {
-    for (const name of missingInExample) {
-      const reference = envUsageMap.get(name)?.[0];
-      issues.push({
-        severity: "warn", file: reference?.file ?? exampleFiles[0], line: reference?.line ?? 1,
-        msg: `Variable de entorno ${name} usada en código pero ausente en ${exampleFiles[0]}`
-      });
-    }
+  const reverseDeps = buildReverseDeps(codeFiles);
+  for (const cycle of findCycles(codeFiles)) {
+    issues.push({ severity: "error", file: cycle.split(": ")[1]?.split(" -> ")[0] ?? "proyecto", line: 1, msg: `Dependencia circular detectada: ${cycle}` });
   }
-
+  const envAudit = buildEnvAudit(scan, usage, issues);
   const apiCrossMap = buildApiCrossMap(codeFiles);
-  for (const orphan of apiCrossMap.orphanFrontend) {
-    issues.push({
-      severity: "warn", file: orphan.file, line: orphan.line,
-      msg: `Endpoint llamado desde frontend sin ruta backend detectada: ${orphan.method} ${orphan.normalizedPath}`
-    });
+  for (const call of apiCrossMap.orphanFrontend) {
+    issues.push({ severity: "warn", file: call.file, line: call.line, msg: `Endpoint frontend sin ruta backend: ${call.method} ${call.normalizedPath}` });
   }
-  const envAudit = {
-    exampleFiles,
-    used: usedEnvNames.map((name) => ({ name, refs: envUsageMap.get(name) ?? [] })),
-    declared: [...declared].sort(),
-    missingInExample,
-    unusedInExample
-  };
   return { scan, codeFiles, reverseDeps, tables, issues, envAudit, apiCrossMap };
 }
