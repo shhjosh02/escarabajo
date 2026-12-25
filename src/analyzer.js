@@ -4,6 +4,7 @@ import path from "node:path";
 import { parse } from "@babel/parser";
 import traverseModule from "@babel/traverse";
 import { extractPolyglotFallback } from "./polyglot.js";
+import { applyLineSuppressions } from "./suppressions.js";
 
 const traverse = traverseModule.default ?? traverseModule;
 const RESOLVE_EXTS = [
@@ -14,6 +15,7 @@ const SECRET_REGEX = /\b(sk-[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z
 const HTTP_METHODS = new Set(["get", "post", "put", "patch", "delete", "options", "head"]);
 const ENV_BUILTINS = new Set(["NODE_ENV", "MODE", "DEV", "PROD", "SSR", "BASE_URL", "TZ", "HOME", "PATH", "PWD"]);
 const ENV_EXAMPLE = /^\.env\.(?:example|sample|template)$/i;
+const TEST_HOOKS = new Set(["describe", "it", "test", "beforeEach", "afterEach"]);
 
 // Resuelve imports relativos e informa claramente los que no existen.
 function resolveInternalImport(from, specifier, fileSet) {
@@ -28,7 +30,7 @@ function createFileInfo(file) {
   return {
     relPath: file.relPath, dir: file.dir, lines: file.lines, imports: [], externalDeps: [],
     exports: [], functions: [], symbols: [], routes: [], routeDetails: [], clientCalls: [],
-    envVars: [], effects: [], hasTypes: false, role: ""
+    envVars: [], effects: [], hasTypes: false, role: "", fileRole: file.role ?? "production"
   };
 }
 
@@ -67,22 +69,63 @@ function addEnv(info, usage, file, name, line) {
 // Cuenta decisiones de flujo y evita mezclar las funciones internas con la externa.
 function measureFunction(functionPath) {
   let complexity = 1;
+  const metrics = {
+    ifs: 0, switches: 0, loops: 0, loopDepth: 0, maxLoopDepth: 0,
+    catches: 0, hooks: 0, stateHooks: 0, effectHooks: 0, jsx: 0
+  };
+  const loopVisitor = {
+    enter() { complexity += 1; enterLoop(metrics); },
+    exit() { exitLoop(metrics); }
+  };
   functionPath.traverse({
     Function(inner) { inner.skip(); },
-    IfStatement() { complexity += 1; },
-    SwitchCase(branch) { if (branch.node.test) complexity += 1; },
-    ForStatement() { complexity += 1; },
-    ForInStatement() { complexity += 1; },
-    ForOfStatement() { complexity += 1; },
-    WhileStatement() { complexity += 1; },
-    DoWhileStatement() { complexity += 1; },
-    CatchClause() { complexity += 1; },
+    IfStatement() { complexity += 1; metrics.ifs += 1; },
+    SwitchCase(branch) { if (branch.node.test) { complexity += 1; metrics.switches += 1; } },
+    ForStatement: loopVisitor,
+    ForInStatement: loopVisitor,
+    ForOfStatement: loopVisitor,
+    WhileStatement: loopVisitor,
+    DoWhileStatement: loopVisitor,
+    CatchClause() { complexity += 1; metrics.catches += 1; },
+    CallExpression(pathNode) {
+      const callee = pathNode.node.callee;
+      if (callee.type !== "Identifier") return;
+      if (/^use(?:State|Effect|Reducer|Memo|Callback|Context|Ref)$/.test(callee.name)) metrics.hooks += 1;
+      if (callee.name === "useState") metrics.stateHooks += 1;
+      if (callee.name === "useEffect") metrics.effectHooks += 1;
+    },
+    JSXElement() { metrics.jsx += 1; },
+    JSXFragment() { metrics.jsx += 1; },
     LogicalExpression(branch) {
       if (branch.node.operator === "&&" || branch.node.operator === "||") complexity += 1;
     },
     ConditionalExpression() { complexity += 1; }
   });
-  return complexity;
+  return { complexity, metrics };
+}
+
+// Actualiza profundidad de bucles para distinguir anidamiento de cantidad.
+function enterLoop(metrics) {
+  metrics.loops += 1;
+  metrics.loopDepth += 1;
+  metrics.maxLoopDepth = Math.max(metrics.maxLoopDepth, metrics.loopDepth);
+}
+
+function exitLoop(metrics) {
+  metrics.loopDepth -= 1;
+}
+
+// Identifica funciones dentro del callback de un hook de pruebas.
+function isTestCallback(functionPath) {
+  let current = functionPath;
+  while (current.parentPath) {
+    const parent = current.parentPath;
+    if (parent.isCallExpression() &&
+        TEST_HOOKS.has(parent.node.callee?.name) &&
+        parent.node.arguments.includes(current.node)) return true;
+    current = parent;
+  }
+  return false;
 }
 
 // Describe una función: nombre, rango, tamaño y decisiones de control.
@@ -93,9 +136,11 @@ function registerFunction(functionPath, file, info, issues) {
   const line = node.loc?.start.line ?? 1;
   const endLine = node.loc?.end.line ?? line;
   const length = endLine - line + 1;
-  const complexity = measureFunction(functionPath);
-  const details = { name, params: [], line, endLine, length, complexity };
+  const { complexity, metrics } = measureFunction(functionPath);
+  const testCallback = isTestCallback(functionPath);
+  const details = { name, params: [], line, endLine, length, complexity, metrics, testCallback };
   info.functions.push(details);
+  if (testCallback) return;
   if (length > 60) issues.push({ severity: "warn", file: file.relPath, line, msg: `Función muy larga (${length} líneas): ${name}()` });
   if (complexity > 10) issues.push({ severity: "warn", file: file.relPath, line, msg: `Complejidad alta (${complexity}): ${name}()` });
 }
@@ -283,7 +328,8 @@ function analyzeCodeFile(file, fileSet, usage, issues) {
   info._file = file;
   info._issues = issues;
   info._emptyCatchLines = [];
-  if (SECRET_REGEX.test(file.content) && !ENV_EXAMPLE.test(path.posix.basename(file.relPath))) {
+  if (file.role !== "test" && SECRET_REGEX.test(file.content) &&
+      !ENV_EXAMPLE.test(path.posix.basename(file.relPath))) {
     issues.push({ severity: "error", file: file.relPath, line: 1, msg: "Posible API Key o token secreto hardcodeado" });
   }
   try {
@@ -475,5 +521,9 @@ export function analyzeProject(scan) {
   for (const call of apiCrossMap.orphanFrontend) {
     issues.push({ severity: "warn", file: call.file, line: call.line, msg: `Endpoint frontend sin ruta backend: ${call.method} ${call.normalizedPath}` });
   }
-  return { scan, codeFiles, reverseDeps, tables, issues, envAudit, apiCrossMap };
+  const suppressed = applyLineSuppressions(issues, scan.files);
+  return {
+    scan, codeFiles, reverseDeps, tables, issues: suppressed.findings, envAudit,
+    apiCrossMap, ignoredCount: suppressed.ignoredCount
+  };
 }

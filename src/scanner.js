@@ -27,6 +27,10 @@ const TEXT_EXTS = new Set([
   ...CONFIG_EXTS,
   ".sql", ".md", ".py", ".java", ".cs", ".html", ".htm", ".sh", ".dockerfile"
 ]);
+const CONFIG_FILES = [
+  "vite.config.", "playwright.config.", "prisma.config.", "eslint.config.",
+  "tailwind.config.", "postcss.config.", "next.config."
+];
 
 const MAX_FILE_BYTES = 512_000;
 
@@ -52,6 +56,7 @@ function loadGitignore(rootDir) {
   if (!fs.existsSync(gitignorePath)) {
     return { ig, loaded: false };
   }
+
   try {
     const raw = fs.readFileSync(gitignorePath, "utf8");
     ig.add(raw);
@@ -61,21 +66,46 @@ function loadGitignore(rootDir) {
   }
 }
 
+// Carga patrones opcionales para exclusiones locales del análisis SAST.
+function loadEscarabajoIgnore(rootDir) {
+  const ig = ignore();
+  const ignorePath = path.join(rootDir, ".escarabajoignore");
+  if (!fs.existsSync(ignorePath)) return { ig, loaded: false };
+  try {
+    ig.add(fs.readFileSync(ignorePath, "utf8"));
+    return { ig, loaded: true };
+  } catch (error) {
+    throw new Error(`No se pudo leer ${ignorePath}: ${error.message}`, { cause: error });
+  }
+}
+
 // === BLOQUE 3: Recorrido recursivo de carpetas (walk) ===
 // Comprueba los filtros de una carpeta y actualiza el contador de omisiones.
-function skipDirectory(entry, relPath, ig, stats) {
-  const skip = shouldIgnoreDir(entry.name) || ig.ignores(`${relPath}/`);
+function skipDirectory(entry, relPath, gitignore, projectIgnore, stats) {
+  const skip = shouldIgnoreDir(entry.name) || gitignore.ignores(`${relPath}/`) ||
+    projectIgnore.ignores(`${relPath}/`);
   if (skip) stats.ignoredCount += 1;
   return skip;
 }
 
 // Comprueba filtros de archivo, conservando .env como registro sin leer su contenido.
-function skipFile(entry, relPath, ig, stats) {
+function skipFile(entry, relPath, gitignore, projectIgnore, stats) {
   const secretEnv = isSecretEnvFile(entry.name);
   const envExample = isEnvExampleFile(entry.name);
-  const skip = IGNORED_FILES.has(entry.name) || (!secretEnv && !envExample && ig.ignores(relPath));
+  const ignored = gitignore.ignores(relPath) || projectIgnore.ignores(relPath);
+  const skip = IGNORED_FILES.has(entry.name) || (!secretEnv && !envExample && ignored);
   if (skip) stats.ignoredCount += 1;
   return skip;
+}
+
+// Separa tests y configuración de código de producción por ruta y nombre.
+function classifyFileRole(relPath) {
+  const base = path.posix.basename(relPath);
+  const parts = relPath.toLowerCase().split("/");
+  if (parts.some((part) => ["tests", "__tests__", "fixtures"].includes(part)) ||
+      /\.(?:test|spec)\.[^.]+$/i.test(base)) return "test";
+  if (CONFIG_FILES.some((prefix) => base.startsWith(prefix))) return "config";
+  return "production";
 }
 
 // Lee un archivo textual y construye sus indicadores para los demás módulos.
@@ -109,21 +139,24 @@ function createFileRecord(absPath, relPath, entry) {
     isCode: CODE_EXTS.has(ext), isSql: ext === ".sql", isStyle: STYLE_EXTS.has(ext),
     isHtml: ext === ".html" || ext === ".htm",
     isConfig: CONFIG_EXTS.has(ext) || envExample || entry.name === "Dockerfile",
-    isSecretEnv: secretEnv, isEnvExample: envExample, isPackable, content
+    isSecretEnv: secretEnv, isEnvExample: envExample, isPackable,
+    role: classifyFileRole(relPath), content
   };
 }
 
 // Recorre el árbol y deriva cada decisión de filtrado a una función acotada.
-function walk(rootDir, currentDir, ig, files, stats) {
+function walk(rootDir, currentDir, gitignore, projectIgnore, files, stats) {
   const entries = fs.readdirSync(currentDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
     const absPath = path.join(currentDir, entry.name);
     const relPath = path.relative(rootDir, absPath).replace(/\\/g, "/");
     if (entry.isDirectory()) {
-      if (!skipDirectory(entry, relPath, ig, stats)) walk(rootDir, absPath, ig, files, stats);
+      if (!skipDirectory(entry, relPath, gitignore, projectIgnore, stats)) {
+        walk(rootDir, absPath, gitignore, projectIgnore, files, stats);
+      }
       continue;
     }
-    if (skipFile(entry, relPath, ig, stats)) continue;
+    if (skipFile(entry, relPath, gitignore, projectIgnore, stats)) continue;
     const record = createFileRecord(absPath, relPath, entry);
     if (record) files.push(record);
     else stats.ignoredCount += 1;
@@ -162,12 +195,13 @@ function buildTreeText(files) {
 
 // Punto de entrada público: escanea la carpeta raíz y devuelve el inventario completo.
 export function scanProject(rootDir) {
-  const { ig, loaded: gitignoreLoaded } = loadGitignore(rootDir);
+  const { ig: gitignore, loaded: gitignoreLoaded } = loadGitignore(rootDir);
+  const { ig: projectIgnore, loaded: escarabajoignoreLoaded } = loadEscarabajoIgnore(rootDir);
   const files = [];
   const stats = { ignoredCount: 0 };
   const scanWarnings = [];
 
-  walk(rootDir, rootDir, ig, files, stats);
+  walk(rootDir, rootDir, gitignore, projectIgnore, files, stats);
 
   const pkgFile = files.find((file) => file.relPath === "package.json");
   let stack = { name: path.basename(rootDir), dependencies: [] };
@@ -193,6 +227,7 @@ export function scanProject(rootDir) {
     files,
     treeText: buildTreeText(files),
     gitignoreLoaded,
+    escarabajoignoreLoaded,
     ignoredCount: stats.ignoredCount,
     scanWarnings
   };

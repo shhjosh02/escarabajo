@@ -25,10 +25,12 @@ const PatchSchema = z.union([
 // Convierte ruta relativa o absoluta interna a una ruta relativa segura.
 export function cleanRelativePath(input, rootDir = process.cwd()) {
   const raw = String(input).replace(/\\/g, "/");
+  if (raw.trim() === "") throw new Error(`Ruta fuera del proyecto o no válida: ${input}`);
   const root = path.resolve(rootDir);
   const absolute = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(root, raw);
+  if (absolute === root) return "";
   const relative = path.relative(root, absolute);
-  if (relative === ".") return "";
+  if (relative === "") return "";
   if (!relative || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
     throw new Error(`Ruta fuera del proyecto o no válida: ${input}`);
   }

@@ -1,4 +1,4 @@
-# Escarabajo 3.1
+# Escarabajo 3.2
 
 CLI de análisis estático para entender arquitectura, revisar riesgos y preparar contexto de código para asistentes de IA. No ejecuta el código analizado y bloquea archivos `.env` reales.
 
@@ -93,6 +93,21 @@ escarabajo vigia
 ```
 
 El Doctor resume salud, hallazgos SAST y deuda técnica. El informe JSON está pensado para integraciones automatizadas. `limpiar` es de solo lectura: presenta rangos exactos y sugerencias, pero nunca elimina código. El Centinela informa imports rotos, ciclos, secretos, funciones largas y complejidad alta al detectar cambios.
+
+Doctor distribuye la nota entre seguridad (50 puntos), complejidad y arquitectura (30) e higiene y deuda técnica (20). La complejidad y la higiene se ponderan por densidad por cada mil líneas de producción, con un mínimo de 500 líneas.
+
+### Roles, exclusiones y supresiones SAST
+
+El escáner clasifica archivos como producción, tests o configuración. Los tests se reconocen por `tests/`, `__tests__/`, `fixtures/`, `*.test.*` y `*.spec.*`; los archivos habituales de configuración Vite, Playwright, Prisma, ESLint, Tailwind, PostCSS y Next también se separan para evitar alertas de exports internos.
+
+Un `.escarabajoignore` opcional en la raíz acepta patrones con sintaxis de `.gitignore` para excluir archivos o carpetas del análisis. Para silenciar un hallazgo verificado en una línea concreta, coloca justo antes:
+
+```js
+// escarabajo-ignore-next-line: motivo de la excepción
+eval(codigoRevisado);
+```
+
+Las supresiones explícitas se cuentan en los reportes de Doctor, seguridad y limpieza. Las rutas públicas reconocidas para las mutaciones son `/login`, `/register`, `/signup`, `/forgot-password`, `/reset-password`, `/verify-code`, `/health`, `/webhook`, `/webhooks/*`, `/dni-lookup` y `/activate`.
 
 ## Desarrollo
 

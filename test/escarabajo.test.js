@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { encode } from "gpt-tokenizer";
+import { parse as parseJavaScript } from "@babel/parser";
 import { scanProject } from "../src/scanner.js";
 import { analyzeProject } from "../src/analyzer.js";
 import { cleanRelativePath, applySurgicalPatch, exportBriefing } from "../src/packer.js";
@@ -14,6 +15,8 @@ import { generateSkeleton } from "../src/skeleton.js";
 import { extractPolyglotSignatures } from "../src/polyglot.js";
 import { analyzeSecurity } from "../src/security.js";
 import { analyzeCleanliness } from "../src/cleaner.js";
+import { buildFlowDiagram, buildHtmlViewer } from "../src/diagrams.js";
+import { formatDoctor } from "../src/exporter.js";
 
 // Crea un proyecto vacío con carpeta src para probar comandos en aislamiento.
 function makeProject(t) {
@@ -71,6 +74,15 @@ test("cirugía acepta rutas internas absolutas y relativas y bloquea las externa
   assert.equal(cleanRelativePath("src/main.js", root), "src/main.js");
   assert.equal(cleanRelativePath(path.join(root, "src", "main.js"), root), "src/main.js");
   assert.throws(() => cleanRelativePath(path.join(root, "..", "fuera.js"), root), /fuera del proyecto/);
+});
+
+test("cirugía acepta la raíz y sigue bloqueando rutas vacías y externas", (t) => {
+  const root = makeProject(t);
+  assert.equal(cleanRelativePath(".", root), "");
+  assert.equal(cleanRelativePath("./", root), "");
+  assert.equal(cleanRelativePath(root, root), "");
+  assert.throws(() => cleanRelativePath("  ", root), /no válida/);
+  assert.throws(() => cleanRelativePath("../secreto", root), /fuera del proyecto/);
 });
 
 test("aplicar bloquea enlaces simbólicos que salen del proyecto", (t) => {
@@ -184,4 +196,178 @@ test("cleaner detecta archivos de código huérfanos sin borrar nada", (t) => {
     item.rule === "ORPHAN_SOURCE_FILE" && item.file === "src/orphan.js"
   ));
   assert.equal(fs.existsSync(orphan), true);
+});
+
+test("el mapa muestra tres capas ordenadas y el visor valida XML estricto", (t) => {
+  const root = makeProject(t);
+  fs.mkdirSync(path.join(root, "bin"));
+  fs.writeFileSync(path.join(root, "bin", "cli.js"), "import '../src/analyzer.js';\n");
+  fs.writeFileSync(path.join(root, "src", "main.js"), "import './analyzer.js';\n");
+  fs.writeFileSync(path.join(root, "src", "analyzer.js"), "import './db.js';\nexport function analyze() { return true; }\n");
+  fs.writeFileSync(path.join(root, "src", "db.js"), 'import pg from "pg";\nexport function save() { return pg; }\n');
+  const analysis = analyzeProject(scanProject(root));
+  const diagram = buildFlowDiagram(analysis);
+  const html = buildHtmlViewer("Prueba", [{ title: "Flujo", code: diagram }], {}, []);
+  const script = html.match(/<script type="module">([\s\S]*?)<\/script>/)?.[1];
+  assert.match(diagram, /flowchart LR/);
+  assert.match(diagram, /ENTRADA · Triggers \/ CLI \/ Rutas/);
+  assert.match(diagram, /PROCESO · Lógica y Servicios/);
+  assert.match(diagram, /SALIDA · Datos y Externos/);
+  assert.match(diagram, /main\.js · \d+ líneas · Entrada/);
+  assert.match(diagram, /analyzer\.js · \d+ líneas · Lógica/);
+  assert.match(diagram, /db\.js · \d+ líneas · Datos\/API/);
+  assert.doesNotMatch(diagram, /<br\s*>/i);
+  assert.match(html, /htmlLabels: false/);
+  assert.match(html, /parseFromString\(svg, "image\/svg\+xml"\)/);
+  assert.match(html, /parsererror/);
+  assert.ok(script);
+  assert.doesNotThrow(() => parseJavaScript(script, { sourceType: "module" }));
+});
+
+// === BLOQUE 6: Roles, rutas protegidas, puntaje y supresiones ===
+test("el escáner clasifica roles y cleaner excluye configuración, páginas y callbacks de tests", (t) => {
+  const root = makeProject(t);
+  fs.mkdirSync(path.join(root, "src", "pages"), { recursive: true });
+  fs.mkdirSync(path.join(root, "tests"));
+  fs.mkdirSync(path.join(root, "fixtures"));
+  const callback = [
+    'describe("suite", () => {',
+    '  it("caso", () => {',
+    ...Array.from({ length: 61 }, (_, index) => `    void ${index};`),
+    "  });",
+    "});"
+  ].join("\n");
+  fs.writeFileSync(path.join(root, "src", "suite.test.js"), callback);
+  fs.writeFileSync(path.join(root, "src", "auth.test.js"), 'const apiToken = "ghp_12345678901234567890";');
+  fs.writeFileSync(path.join(root, "tests", "runner.js"), "export const runner = true;");
+  fs.writeFileSync(path.join(root, "fixtures", "sample.js"), "export const sample = true;");
+  fs.writeFileSync(path.join(root, "vite.config.js"), "export const unusedConfig = true;");
+  fs.writeFileSync(path.join(root, "src", "pages", "home.jsx"), "export default function Home() { return <main />; }");
+  fs.writeFileSync(path.join(root, "src", "main.js"), "export const main = true;");
+
+  const scan = scanProject(root);
+  const roles = new Map(scan.files.map((file) => [file.relPath, file.role]));
+  assert.equal(roles.get("src/suite.test.js"), "test");
+  assert.equal(roles.get("tests/runner.js"), "test");
+  assert.equal(roles.get("fixtures/sample.js"), "test");
+  assert.equal(roles.get("vite.config.js"), "config");
+  assert.equal(roles.get("src/main.js"), "production");
+  const analysis = analyzeProject(scan);
+  const security = analyzeSecurity(analysis);
+  const cleaning = analyzeCleanliness(analysis);
+  assert.equal(security.some((item) => item.rule === "HARDCODED_SECRET"), false);
+  assert.equal(cleaning.findings.some((item) =>
+    item.file === "vite.config.js" && item.rule === "UNUSED_INTERNAL_EXPORT"
+  ), false);
+  assert.equal(cleaning.findings.some((item) =>
+    item.file === "src/pages/home.jsx" && item.rule === "UNUSED_INTERNAL_EXPORT"
+  ), false);
+  assert.equal(cleaning.findings.some((item) =>
+    item.file === "src/suite.test.js" && item.rule === "OVERSIZED_FUNCTION"
+  ), false);
+});
+
+test("SAST respeta middleware previo y permite solo las rutas públicas definidas", (t) => {
+  const root = makeProject(t);
+  fs.mkdirSync(path.join(root, "server", "routes"), { recursive: true });
+  fs.writeFileSync(path.join(root, "server", "routes", "admin.js"), [
+    "router.use(requireAuth);",
+    'router.post("/records", saveRecord);',
+    'router.post("/login", login);',
+    'router.post("/webhooks/payment", webhook);'
+  ].join("\n"));
+  fs.mkdirSync(path.join(root, "server", "api"), { recursive: true });
+  fs.writeFileSync(path.join(root, "server", "api", "admin.js"), [
+    'app.use("/api/admin", requireAdmin);',
+    'app.post("/api/admin/records", saveRecord);'
+  ].join("\n"));
+  fs.writeFileSync(path.join(root, "server", "routes", "public.js"), [
+    'router.post("/register", register);',
+    'router.post("/forgot-password", recover);',
+    'router.post("/reset-password", reset);',
+    'router.post("/verify-code", verify);',
+    'router.post("/health", health);',
+    'router.post("/webhook", webhook);',
+    'router.post("/dni-lookup", lookup);',
+    'router.post("/activate", activate);',
+    'router.post("/records", saveRecord);'
+  ].join("\n"));
+  const findings = analyzeSecurity(analyzeProject(scanProject(root)));
+  assert.equal(findings.filter((item) => item.rule === "UNPROTECTED_MUTATION_ROUTE").length, 1);
+  assert.equal(findings.find((item) => item.rule === "UNPROTECTED_MUTATION_ROUTE")?.file,
+    "server/routes/public.js");
+});
+
+test("Doctor limita cada bloque y reduce deuda por densidad de LOC de producción", (t) => {
+  const scoreWithLines = (lineCount) => {
+    const root = makeProject(t);
+    const filler = Array.from({ length: lineCount }, (_, index) => `const filler${index} = ${index};`);
+    fs.writeFileSync(path.join(root, "src", "main.js"), [
+      "export const unused = true;",
+      ...filler
+    ].join("\n"));
+    const analysis = analyzeProject(scanProject(root));
+    const cleaner = analyzeCleanliness(analysis);
+    return JSON.parse(formatDoctor(analysis, true, analyzeSecurity(analysis), cleaner));
+  };
+  const small = scoreWithLines(100);
+  const large = scoreWithLines(1000);
+  assert.equal(small.blocks.security.maximum, 50);
+  assert.equal(small.blocks.complexity.maximum, 30);
+  assert.equal(small.blocks.hygiene.maximum, 20);
+  assert.ok(small.blocks.hygiene.penalty > large.blocks.hygiene.penalty);
+  assert.ok(large.productionLines > small.productionLines);
+});
+
+test("las sugerencias de funciones grandes describen métricas reales del AST", (t) => {
+  const root = makeProject(t);
+  const padding = Array.from({ length: 61 }, (_, index) => `  void ${index};`).join("\n");
+  fs.writeFileSync(path.join(root, "src", "Large.jsx"), [
+    "export function Large() {",
+    "  const [value, setValue] = useState(0);",
+    "  useEffect(() => setValue(value + 1), []);",
+    "  return <div><span>{value}</span></div>;",
+    padding,
+    "}"
+  ].join("\n"));
+  const report = analyzeCleanliness(analyzeProject(scanProject(root)));
+  const finding = report.findings.find((item) => item.rule === "OVERSIZED_FUNCTION");
+  assert.ok(finding);
+  assert.match(finding.fixHint, /1 useState, 1 useEffect y 2 nodos JSX/);
+  assert.doesNotMatch(finding.fixHint, /Extrae validaciones de entrada/);
+});
+
+test("escarabajoignore excluye archivos y next-line suprime en analyzer, SAST y cleaner", (t) => {
+  const root = makeProject(t);
+  fs.mkdirSync(path.join(root, "vendor-copy"));
+  fs.writeFileSync(path.join(root, ".escarabajoignore"), "vendor-copy/\n");
+  fs.writeFileSync(path.join(root, "vendor-copy", "clone.js"), "eval('ignored');");
+  fs.writeFileSync(path.join(root, "src", "broken.js"), [
+    "// escarabajo-ignore-next-line: import verificado por el bundler",
+    'import "./missing.js";'
+  ].join("\n"));
+  fs.writeFileSync(path.join(root, "src", "attack.js"), [
+    "// escarabajo-ignore-next-line: uso revisado",
+    "eval(input);"
+  ].join("\n"));
+  fs.writeFileSync(path.join(root, "src", "feature.js"), [
+    "// escarabajo-ignore-next-line",
+    "export function unusedFeature() { return true; }"
+  ].join("\n"));
+  fs.writeFileSync(path.join(root, "src", "main.js"), "export const main = true;");
+
+  const scan = scanProject(root);
+  assert.equal(scan.escarabajoignoreLoaded, true);
+  assert.equal(scan.files.some((file) => file.relPath === "vendor-copy/clone.js"), false);
+  const analysis = analyzeProject(scan);
+  const security = analyzeSecurity(analysis);
+  const cleaning = analyzeCleanliness(analysis);
+  assert.equal(analysis.issues.some((item) => /Import interno roto/.test(item.msg)), false);
+  assert.equal(security.some((item) => item.rule === "DYNAMIC_CODE_EXECUTION"), false);
+  assert.equal(cleaning.findings.some((item) => item.exportName === "unusedFeature"), false);
+  assert.equal(analysis.ignoredCount, 1);
+  assert.equal(security.ignoredCount, 1);
+  assert.equal(cleaning.ignoredCount, 1);
+  const doctor = JSON.parse(formatDoctor(analysis, true, security, cleaning));
+  assert.equal(doctor.ignoredExplicitly, 3);
 });

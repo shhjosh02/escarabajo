@@ -1,4 +1,10 @@
 // === BLOQUE 1: Limpieza de etiquetas y nodos ===
+const FLOW_LAYERS = [
+  { id: "entrada", title: "ENTRADA · Triggers / CLI / Rutas", role: "Entrada" },
+  { id: "proceso", title: "PROCESO · Lógica y Servicios", role: "Lógica" },
+  { id: "salida", title: "SALIDA · Datos y Externos", role: "Datos/API" }
+];
+
 // Convierte nombres de archivo a identificadores válidos para Mermaid.
 function safeId(str) {
   return `n_${String(str).replace(/[^a-zA-Z0-9_]/g, "_")}`;
@@ -31,36 +37,87 @@ function groupByDirectory(codeFiles, skipScripts = false) {
   return byDir;
 }
 
-// Crea una etiqueta de nodo con el nombre, rol y exports más visibles.
-function flowNode(info) {
-  const functions = (info.exports.length ? info.exports : info.functions.map((fn) => fn.name))
-    .slice(0, 3).map((name) => cleanText(name.split("(")[0])).join(", ");
-  const label = [cleanText(info.relPath.split("/").pop()), cleanText(info.role), functions ? `fn: ${functions}` : ""]
-    .filter(Boolean).join("<br/>");
+// Busca el contenido ya leído por el escáner sin volver a tocar el disco.
+export function getScannedContent(analysis, relPath) {
+  for (const file of analysis.scan.files) {
+    if (file.relPath === relPath) return file.content;
+  }
+  return "";
+}
+
+// Decide si el archivo inicia el flujo por CLI, rutas o comandos de bot.
+function isEntryFile(info, analysis) {
+  const base = info.relPath.split("/").pop().replace(/\.[^.]+$/, "").toLowerCase();
+  const source = getScannedContent(analysis, info.relPath);
+  const importsInternal = info.imports.some((item) => analysis.codeFiles.has(item.to));
+  const hasImporters = (analysis.reverseDeps.get(info.relPath) ?? []).length > 0;
+  return info.relPath.startsWith("bin/") || /^(index|main|app|vigia)$/.test(base) ||
+    info.routes.length > 0 || /\bbot\s*\.\s*command\s*\(/.test(source) ||
+    /\b(?:createServer|listen)\s*\(/.test(source) || (!hasImporters && importsInternal);
+}
+
+// Identifica módulos que escriben archivos, consultan datos o llaman servicios externos.
+function isOutputFile(info) {
+  const outputName = /(?:^|[/_.-])(?:db|database|pg|postgres|prisma|sql|export|storage|repository|repositories|adapter|integration|client)(?:$|[/_.-])/i;
+  return outputName.test(info.relPath) || info.effects.some((effect) =>
+    ["base-de-datos", "disco/fs", "red/HTTP"].includes(effect)
+  );
+}
+
+// Ordena cada archivo en una de las tres columnas del flujo principal.
+function classifyFlowFiles(analysis) {
+  const groups = new Map(FLOW_LAYERS.map((layer) => [layer.id, []]));
+  const layerByFile = new Map();
+  for (const info of analysis.codeFiles.values()) {
+    const layer = isEntryFile(info, analysis) ? "entrada" :
+      isOutputFile(info) ? "salida" : "proceso";
+    groups.get(layer).push(info);
+    layerByFile.set(info.relPath, layer);
+  }
+  for (const files of groups.values()) files.sort((left, right) => left.relPath.localeCompare(right.relPath));
+  return { groups, layerByFile };
+}
+
+// Crea tarjetas cortas con archivo, cantidad de líneas y una etiqueta de rol.
+function flowNode(info, role) {
+  const name = cleanText(info.relPath.split("/").pop());
+  const label = `${name} · ${info.lines} líneas · ${role}`;
   return `    ${safeId(info.relPath)}["${label}"]`;
 }
 
-// Agrega flechas para imports internos del proyecto.
-function appendFlowEdges(lines, analysis) {
+// Conecta columnas distintas con flechas siempre orientadas de izquierda a derecha.
+function appendFlowEdges(lines, analysis, layerByFile) {
+  const edges = new Set();
+  const order = new Map(FLOW_LAYERS.map((layer, index) => [layer.id, index]));
   for (const info of analysis.codeFiles.values()) {
-    if (info.relPath.startsWith("scripts/")) continue;
     for (const imp of info.imports) {
-      if (analysis.codeFiles.has(imp.to) && !imp.to.startsWith("scripts/")) {
-        lines.push(`  ${safeId(info.relPath)} --> ${safeId(imp.to)}`);
-      }
+      const fromLayer = layerByFile.get(info.relPath);
+      const toLayer = layerByFile.get(imp.to);
+      if (!toLayer || fromLayer === toLayer) continue;
+      const [from, to] = order.get(fromLayer) < order.get(toLayer)
+        ? [info.relPath, imp.to] : [imp.to, info.relPath];
+      edges.add(`  ${safeId(from)} --> ${safeId(to)}`);
     }
   }
-
+  lines.push(...edges);
 }
 
-// Convierte el grafo de imports en un diagrama Mermaid de izquierda a derecha.
+// Construye el flujo Entrada → Proceso → Salida con columnas y tarjetas ordenadas.
 export function buildFlowDiagram(analysis) {
-  const lines = ["flowchart LR"];
-  for (const [dir, files] of groupByDirectory(analysis.codeFiles, true)) {
-    lines.push(`  subgraph ${safeId(`dir_${dir}`)} ["${cleanText(dir)}"]`);
-    lines.push(...files.map(flowNode), "  end");
+  const { groups, layerByFile } = classifyFlowFiles(analysis);
+  const lines = ["flowchart LR", "  %% Capas ordenadas de izquierda a derecha"];
+  for (const layer of FLOW_LAYERS) {
+    lines.push(`  subgraph ${layer.id}["${layer.title}"]`, "    direction TB");
+    lines.push(...groups.get(layer.id).map((info) => flowNode(info, layer.role)), "  end");
   }
-  appendFlowEdges(lines, analysis);
+  appendFlowEdges(lines, analysis, layerByFile);
+  lines.push(
+    "  classDef entrada fill:#14532d,stroke:#4ade80,color:#f8fafc,stroke-width:2px",
+    "  classDef proceso fill:#4c1d95,stroke:#c4b5fd,color:#f8fafc,stroke-width:2px",
+    "  classDef salida fill:#0c4a6e,stroke:#38bdf8,color:#f8fafc,stroke-width:2px",
+    "  linkStyle default stroke:#94a3b8,stroke-width:1.5px"
+  );
+  for (const [relPath, layer] of layerByFile) lines.push(`  class ${safeId(relPath)} ${layer}`);
   return lines.join("\n");
 }
 
@@ -129,8 +186,8 @@ export function buildErDiagram(analysis) {
 
 // Devuelve el nodo de módulo con funciones y rutas resumidas.
 function moduleNode(info) {
-  const functions = info.functions.slice(0, 6).map((fn) => cleanText(fn.name)).join("<br/>");
-  const routes = info.routes.slice(0, 4).map(cleanText).join("<br/>");
+  const functions = info.functions.slice(0, 6).map((fn) => cleanText(fn.name)).join(" · ");
+  const routes = info.routes.slice(0, 4).map(cleanText).join(" · ");
   const labels = [`${cleanText(info.relPath.split("/").pop())} (${info.lines}L)`,
     routes ? `Rutas: ${routes}` : "", functions ? `Funciones: ${functions}` : ""].filter(Boolean);
   return `    ${safeId(info.relPath)}["${labels.join("<br/>")}"]`;
@@ -197,27 +254,66 @@ function viewerData(value) {
   return JSON.stringify(value).replace(/<\/script>/gi, "<\\/script>");
 }
 
-// Muestra el detalle del archivo seleccionado usando texto, no HTML del proyecto.
-function viewerScript(diagrams, files) {
+// Prepara Mermaid, el grafo y los elementos del visor en el navegador.
+function viewerScriptStart(diagrams, files) {
   return `<script type="module">
     import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
-    mermaid.initialize({ startOnLoad: false, theme: "dark" });
+    mermaid.initialize({
+      startOnLoad: false,
+      theme: "dark",
+      securityLevel: "strict",
+      flowchart: { htmlLabels: false, nodeSpacing: 60, rankSpacing: 110, curve: "linear" }
+    });
     const diagrams = ${viewerData(diagrams)};
     const files = ${viewerData(files.map((file) => ({ ...file, nodeId: safeId(file.relPath) })))};
     const nav = document.getElementById("nav");
     const canvas = document.getElementById("canvas");
     const details = document.getElementById("details");
     let scale = 1;
-    function showFile(file) {
-      details.textContent = \`\${file.relPath}\\nRol: \${file.role}\\nSalud: \${file.health}\\nComplejidad máxima: \${Math.max(0, ...file.functions.map((fn) => fn.complexity))}\\nCallers: \${file.callers.map((caller) => caller.from).join(", ") || "ninguno"}\`;
+  `;
+}
+
+// Muestra detalles seguros y valida el SVG como XML antes de insertarlo.
+function viewerDetailsScript() {
+  return `
+    function addDetailBlock(title, value) {
+      const section = document.createElement("section");
+      section.className = "detail-block";
+      const heading = document.createElement("h4");
+      heading.textContent = title;
+      const text = document.createElement("p");
+      text.textContent = value;
+      section.append(heading, text);
+      details.append(section);
     }
+    function showFile(file) {
+      details.replaceChildren();
+      const incoming = [...file.callers.map((caller) => caller.from), ...file.triggers];
+      const functions = file.functions.slice(0, 5).map((fn) => \`\${fn.name} (L\${fn.line})\`);
+      const outputs = [...file.internalImports, ...file.externalDeps];
+      addDetailBlock("Qué entra", incoming.join("\\n") || "Sin callers o triggers detectados.");
+      addDetailBlock("Qué hace", \`\${file.role} · \${file.health}\\nFunciones: \${functions.join(", ") || "sin funciones detectadas"}\`);
+      addDetailBlock("Qué sale", outputs.join("\\n") || "Sin módulos o librerías llamadas.");
+    }
+    function parseSvg(svg) {
+      const parsed = new DOMParser().parseFromString(svg, "image/svg+xml");
+      if (parsed.querySelector("parsererror") || parsed.documentElement.localName !== "svg") {
+        throw new Error("Mermaid produjo un SVG/XML mal formado; no se mostrará.");
+      }
+      return document.importNode(parsed.documentElement, true);
+    }
+  `;
+}
+
+// Dibuja diagramas, conecta los nodos con el panel y controla el zoom.
+function viewerRenderScript() {
+  return `
     async function showDiagram(item, button) {
       document.querySelectorAll("#nav button").forEach((entry) => entry.classList.remove("active"));
       button.classList.add("active");
       try {
         const result = await mermaid.render("graph_" + Date.now(), item.code);
-        const parsed = new DOMParser().parseFromString(result.svg, "image/svg+xml");
-        canvas.replaceChildren(parsed.documentElement);
+        canvas.replaceChildren(parseSvg(result.svg));
         canvas.querySelectorAll("g.node").forEach((node) => {
           const file = files.find((entry) => node.id.includes(entry.nodeId));
           if (file) { node.style.cursor = "pointer"; node.onclick = () => showFile(file); }
@@ -236,7 +332,12 @@ function viewerScript(diagrams, files) {
     document.getElementById("zoomIn").onclick = () => { scale += 0.2; canvas.style.transform = \`scale(\${scale})\`; };
     document.getElementById("zoomOut").onclick = () => { scale = Math.max(0.4, scale - 0.2); canvas.style.transform = \`scale(\${scale})\`; };
     document.getElementById("reset").onclick = () => { scale = 1; canvas.style.transform = "scale(1)"; };
-  </script>`;
+  `;
+}
+
+// Une las piezas del script para mantener corto el armado del visor.
+function viewerScript(diagrams, files) {
+  return `${viewerScriptStart(diagrams, files)}${viewerDetailsScript()}${viewerRenderScript()}</script>`;
 }
 
 // Devuelve el HTML completo con navegación, grafo y panel de salud del archivo.
@@ -253,9 +354,10 @@ export function buildHtmlViewer(projectName, diagrams, metadata, files = []) {
       #nav button.active,#nav button:hover{background:#f97316;color:#0f172a}
       header{padding:12px;background:#1e293b;display:flex;justify-content:space-between}
       #stage{flex:1;overflow:auto;padding:24px}#canvas{transform-origin:top left}
-      #details{white-space:pre-wrap;font-size:12px;color:#cbd5e1}
+      #details{font-size:12px;color:#cbd5e1}.detail-block{border-top:1px solid #475569;padding:4px 0}
+      .detail-block h4{color:#f8fafc;margin:8px 0 4px}.detail-block p{white-space:pre-wrap;margin:0;line-height:1.5}
     </style></head><body><aside><h2>Escarabajo Map</h2><div id="nav"></div>
-      <h3>Detalle del archivo</h3><pre id="details">Haz clic en un nodo del grafo.</pre></aside>
+      <h3>Detalle del archivo</h3><div id="details"><p>Haz clic en un nodo del grafo.</p></div></aside>
     <main><header><strong>${cleanText(projectName)}</strong><div>
       <button id="zoomOut">-</button><button id="reset">100%</button><button id="zoomIn">+</button>
       </div></header><div id="stage"><div id="canvas"></div></div></main></body></html>`;

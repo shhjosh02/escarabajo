@@ -35,6 +35,11 @@ export async function runInteractive() {
     args.push(String(file));
   }
   if (action === "pack") args.push(".");
-  await runCommand(args);
-  outro("Listo.");
+  try {
+    await runCommand(args);
+    outro("Listo.");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    outro(`No se pudo completar esa acción. ${message}`);
+  }
 }
