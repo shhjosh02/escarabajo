@@ -10,6 +10,8 @@ import { exportMapBundle, exportImpactReport, formatAudit, formatDoctor } from "
 import { explainFile } from "../src/mentor.js";
 import { runInteractive } from "../src/interactive.js";
 import { startWatcher } from "../src/watcher.js";
+import { analyzeSecurity, formatSecurity } from "../src/security.js";
+import { analyzeCleanliness, formatCleaning } from "../src/cleaner.js";
 import {
   exportPack,
   exportBriefing,
@@ -24,8 +26,8 @@ const program = new Command();
 // Configuración compartida de nombre, descripción y versión.
 program
   .name("escarabajo")
-  .description("Escarabajo v3.0 — análisis de arquitectura, mentoría, salud y contexto para IA")
-  .version("3.0.0");
+  .description("Escarabajo v3.1 — análisis de arquitectura, seguridad, deuda técnica y contexto para IA")
+  .version("3.1.0");
 
 // === BLOQUE 2: Mapa y preparación de contexto ===
 // Cada comando construye el análisis una sola vez y delega la escritura al módulo responsable.
@@ -178,7 +180,27 @@ program
   .option("--json", "Imprime únicamente el informe JSON")
   .action((opts) => {
     const analysis = analyzeProject(scanProject(process.cwd()));
-    console.log(formatDoctor(analysis, Boolean(opts.json)));
+    const security = analyzeSecurity(analysis);
+    const cleanliness = analyzeCleanliness(analysis);
+    console.log(formatDoctor(analysis, Boolean(opts.json), security, cleanliness));
+  });
+
+program
+  .command("seguridad")
+  .description("Busca riesgos SAST en JavaScript y TypeScript")
+  .option("--json", "Imprime únicamente el arreglo JSON de hallazgos")
+  .action((opts) => {
+    const analysis = analyzeProject(scanProject(process.cwd()));
+    console.log(formatSecurity(analyzeSecurity(analysis), Boolean(opts.json)));
+  });
+
+program
+  .command("limpiar")
+  .description("Reporta deuda técnica sin borrar ni modificar archivos")
+  .option("--json", "Imprime el reporte JSON")
+  .action((opts) => {
+    const analysis = analyzeProject(scanProject(process.cwd()));
+    console.log(formatCleaning(analyzeCleanliness(analysis), Boolean(opts.json)));
   });
 
 program

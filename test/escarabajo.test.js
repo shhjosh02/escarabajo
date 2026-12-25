@@ -12,6 +12,8 @@ import { cleanRelativePath, applySurgicalPatch, exportBriefing } from "../src/pa
 import { countTokens } from "../src/tokens.js";
 import { generateSkeleton } from "../src/skeleton.js";
 import { extractPolyglotSignatures } from "../src/polyglot.js";
+import { analyzeSecurity } from "../src/security.js";
+import { analyzeCleanliness } from "../src/cleaner.js";
 
 // Crea un proyecto vacío con carpeta src para probar comandos en aislamiento.
 function makeProject(t) {
@@ -130,4 +132,56 @@ test("aplicar muestra errores claros para parches JSON inválidos", (t) => {
   const patchFile = path.join(root, "patch.json");
   fs.writeFileSync(patchFile, JSON.stringify({ file: "src/missing.js", find: "", replace: "x", ignored: true }));
   assert.throws(() => applySurgicalPatch(root, patchFile), /Parche inválido/);
+});
+
+// === BLOQUE 5: Seguridad estática y deuda técnica ===
+test("SAST detecta interpolación SQL, asignación XSS y eval", (t) => {
+  const root = makeProject(t);
+  const source = [
+    "function attack(db, value, element) {",
+    "  db.query(`SELECT * FROM users WHERE id = ${value}`);",
+    "  element.innerHTML = value;",
+    "  eval(value);",
+    '  execFileSync("git", args);',
+    "}"
+  ].join("\n");
+  fs.writeFileSync(path.join(root, "src", "attack.js"), source);
+  const findings = analyzeSecurity(analyzeProject(scanProject(root)));
+  assert.ok(findings.some((item) => item.rule === "SQL_INJECTION"));
+  assert.ok(findings.some((item) => item.rule === "UNSAFE_HTML_ASSIGNMENT"));
+  assert.ok(findings.some((item) => item.rule === "DYNAMIC_CODE_EXECUTION"));
+  assert.ok(findings.some((item) => item.rule === "DYNAMIC_COMMAND_EXECUTION"));
+});
+
+test("SAST no marca consultas parametrizadas ni execFileSync con array fijo", (t) => {
+  const root = makeProject(t);
+  const source = [
+    'db.query("SELECT * FROM users WHERE id = $1", [id]);',
+    'execFileSync("git", ["status", "--short"]);'
+  ].join("\n");
+  fs.writeFileSync(path.join(root, "src", "safe.js"), source);
+  const findings = analyzeSecurity(analyzeProject(scanProject(root)));
+  assert.deepEqual(findings, []);
+});
+
+test("cleaner detecta exports internos sin uso", (t) => {
+  const root = makeProject(t);
+  fs.writeFileSync(path.join(root, "src", "feature.js"), "export function unusedFeature() { return 'feature'; }\n");
+  fs.writeFileSync(path.join(root, "src", "main.js"), "export const main = true;\n");
+  const report = analyzeCleanliness(analyzeProject(scanProject(root)));
+  assert.ok(report.findings.some((item) =>
+    item.rule === "UNUSED_INTERNAL_EXPORT" && item.exportName === "unusedFeature"
+  ));
+});
+
+test("cleaner detecta archivos de código huérfanos sin borrar nada", (t) => {
+  const root = makeProject(t);
+  const orphan = path.join(root, "src", "orphan.js");
+  fs.writeFileSync(orphan, "export function orphanOnly() { return 'orphan'; }\n");
+  fs.writeFileSync(path.join(root, "src", "main.js"), "export const main = true;\n");
+  const report = analyzeCleanliness(analyzeProject(scanProject(root)));
+  assert.ok(report.findings.some((item) =>
+    item.rule === "ORPHAN_SOURCE_FILE" && item.file === "src/orphan.js"
+  ));
+  assert.equal(fs.existsSync(orphan), true);
 });

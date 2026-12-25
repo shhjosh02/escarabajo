@@ -109,7 +109,11 @@ function importVisitor(file, fileSet, info, issues) {
     if (resolved?.startsWith("ROTO:")) {
       issues.push({ severity: "error", file: file.relPath, line: p.node.loc?.start.line ?? 1, msg: `Import interno roto: ${specifier}` });
     } else if (resolved) {
-      info.imports.push({ to: resolved, line: p.node.loc?.start.line ?? 1, isTypeOnly: p.node.importKind === "type" });
+      info.imports.push({
+        to: resolved, line: p.node.loc?.start.line ?? 1,
+        isTypeOnly: p.node.importKind === "type",
+        names: p.node.specifiers.map(importedName)
+      });
     } else {
       info.externalDeps.push(specifier);
       if (/^(?:node:)?(?:fs|fs\/promises)$/.test(specifier)) info.effects.push("disco/fs");
@@ -119,12 +123,19 @@ function importVisitor(file, fileSet, info, issues) {
   };
 }
 
+// Devuelve el nombre público solicitado por cada tipo de import.
+function importedName(specifier) {
+  if (specifier.type === "ImportDefaultSpecifier") return "default";
+  if (specifier.type === "ImportNamespaceSpecifier") return "*";
+  return specifier.imported?.name ?? specifier.imported?.value;
+}
+
 // Recoge exports visibles sin alterar el nombre ni el contrato público.
 function exportVisitors(info) {
   return {
     ExportNamedDeclaration(p) {
       const declaration = p.node.declaration;
-      if (declaration?.id?.name) info.exports.push(declaration.id.name);
+      collectDeclarationExports(declaration, info);
       for (const item of p.node.specifiers) info.exports.push(item.exported?.name ?? item.exported?.value);
       if (/TSInterface|TSTypeAlias/.test(declaration?.type ?? "")) info.hasTypes = true;
     },
@@ -132,6 +143,15 @@ function exportVisitors(info) {
       info.exports.push(`default:${p.node.declaration?.id?.name ?? "default"}`);
     }
   };
+}
+
+// Incluye exports de funciones, clases, tipos y constantes.
+function collectDeclarationExports(declaration, info) {
+  if (declaration?.id?.name) info.exports.push(declaration.id.name);
+  if (declaration?.type !== "VariableDeclaration") return;
+  for (const item of declaration.declarations) {
+    if (item.id.type === "Identifier") info.exports.push(item.id.name);
+  }
 }
 
 // Encuentra referencias a process.env e import.meta.env.
@@ -232,7 +252,7 @@ function declarationVisitors(info) {
       if (isTopLevelFunction(p)) {
         const node = p.node;
         info.symbols.push({
-          name: functionName(p), kind: "function", startLine: node.loc?.start.line ?? 1,
+          name: getFunctionName(p), kind: "function", startLine: node.loc?.start.line ?? 1,
           endLine: node.loc?.end.line ?? 1,
           exported: p.parentPath.isExportNamedDeclaration() || p.parentPath.isExportDefaultDeclaration()
         });
@@ -242,7 +262,7 @@ function declarationVisitors(info) {
 }
 
 // Devuelve el nombre más útil disponible para declaración, variable o método.
-function functionName(functionPath) {
+export function getFunctionName(functionPath) {
   const node = functionPath.node;
   return node.id?.name ?? functionPath.parentPath.node.id?.name ??
     node.key?.name ?? `anónima L${node.loc?.start.line ?? 1}`;

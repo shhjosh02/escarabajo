@@ -216,7 +216,8 @@ function viewerScript(diagrams, files) {
       button.classList.add("active");
       try {
         const result = await mermaid.render("graph_" + Date.now(), item.code);
-        canvas.innerHTML = result.svg;
+        const parsed = new DOMParser().parseFromString(result.svg, "image/svg+xml");
+        canvas.replaceChildren(parsed.documentElement);
         canvas.querySelectorAll("g.node").forEach((node) => {
           const file = files.find((entry) => node.id.includes(entry.nodeId));
           if (file) { node.style.cursor = "pointer"; node.onclick = () => showFile(file); }

@@ -144,7 +144,7 @@ export function exportImpactReport(analysis, target) {
 }
 
 // Calcula una nota de salud reproducible y lista las razones que la reducen.
-export function buildDoctorReport(analysis) {
+function buildDoctorReport(analysis, securityFindings, cleanerReport) {
   let score = 100;
   const findings = analysis.issues.map((item) => ({ ...item }));
   for (const issue of findings) {
@@ -155,15 +155,29 @@ export function buildDoctorReport(analysis) {
     else if (/complejidad alta/i.test(issue.msg)) score -= 4;
     else score -= 2;
   }
-  return { score: Math.max(0, score), status: score >= 85 ? "saludable" : score >= 60 ? "atención" : "riesgo", findings };
+  const security = {
+    total: securityFindings.length,
+    critical: securityFindings.filter((item) => item.severity === "CRITICAL").length,
+    high: securityFindings.filter((item) => item.severity === "HIGH").length,
+    medium: securityFindings.filter((item) => item.severity === "MEDIUM").length
+  };
+  score -= security.critical * 20 + security.high * 10 + security.medium * 3;
+  return {
+    score: Math.max(0, score),
+    status: score >= 85 ? "saludable" : score >= 60 ? "atención" : "riesgo",
+    findings, security, cleaner: cleanerReport?.summary ?? { total: 0 }
+  };
 }
 
 // Produce el resumen humano o JSON sin decorar para integraciones.
-export function formatDoctor(analysis, json = false) {
-  const report = buildDoctorReport(analysis);
+export function formatDoctor(analysis, json = false, securityFindings = [], cleanerReport = null) {
+  const report = buildDoctorReport(analysis, securityFindings, cleanerReport);
   if (json) return JSON.stringify(report, null, 2);
   const color = report.score >= 85 ? pc.green : report.score >= 60 ? pc.yellow : pc.red;
-  return `${color(`Salud Escarabajo: ${report.score}/100 (${report.status})`)}\nHallazgos: ${report.findings.length}`;
+  return `${color(`Salud Escarabajo: ${report.score}/100 (${report.status})`)}\n` +
+    `Hallazgos de análisis: ${report.findings.length}\n` +
+    `Seguridad: ${report.security.total} (${report.security.critical} críticos, ${report.security.high} altos)\n` +
+    `Deuda técnica: ${report.cleaner.total}`;
 }
 
 // Presenta hallazgos de auditoría con ubicación y nivel en la terminal.

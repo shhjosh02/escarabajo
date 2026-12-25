@@ -2,11 +2,10 @@
 // Empaqueta código y aplica cambios sin permitir que una ruta salga del proyecto.
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
-import { execFileSync, execSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { parse } from "@babel/parser";
 import { z } from "zod";
-import { countTokens, DEFAULT_TOKEN_BUDGET } from "./tokens.js";
+import { countTokens, DEFAULT_TOKEN_BUDGET, evaluateBudget } from "./tokens.js";
 import { skeletonFile } from "./skeleton.js";
 
 const SECRET_ENV = /^\.env(?:\..+)?$/i;
@@ -198,22 +197,24 @@ export function exportPack(analysis, targets, {
   const outputPath = path.resolve(analysis.scan.rootDir, outFile);
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   fs.writeFileSync(outputPath, result.output, "utf8");
+  const budget = evaluateBudget([{ label: "pack", content: result.output }], limit);
   return {
     outPath: outputPath, filesCount: result.included, autoDepsCount: Math.max(0, result.included - entries.length),
     totalLines: all.filter((item) => result.output.includes(`\`${item.file.relPath}\``)).reduce((sum, item) => sum + item.file.lines, 0),
-    tokensEst: result.tokens, skipped
+    tokensEst: budget.totalTokens, skipped
   };
 }
 
 // Ejecuta Git sin convertir errores legítimos en un éxito aparente.
 function runGit(rootDir, args) {
-  try {
-    return execFileSync("git", args, { cwd: rootDir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-  } catch (error) {
-    if (error.code === "ENOENT") throw new Error("No se encontró Git en el sistema.", { cause: error });
-    if (error.status === 128) return "";
-    throw error;
-  }
+  const result = spawnSync("git", args, {
+    cwd: rootDir, encoding: "utf8", maxBuffer: 10 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "ignore"]
+  });
+  if (result.error) throw new Error(`No se pudo ejecutar Git: ${result.error.message}`, { cause: result.error });
+  if (result.status === 128) return "";
+  if (result.status !== 0) throw new Error(`Git terminó con código ${result.status}.`);
+  return result.stdout.trim();
 }
 
 // Elimina del diff cualquier bloque cuyo archivo sea un .env real.
@@ -387,6 +388,62 @@ function validateSyntax(filename, source) {
   parse(source, { sourceType: "unambiguous", plugins: ["typescript", "jsx", "decorators-legacy", "classProperties"] });
 }
 
+// Cierra una palabra del comando cuando aparece un espacio sin comillas.
+function flushCommandWord(state, args) {
+  if (!state.started) return;
+  args.push(state.word);
+  state.word = "";
+  state.started = false;
+}
+
+// Añade un carácter dentro de una palabra entre comillas.
+function readQuotedCharacter(state, char) {
+  if (char === state.quote) state.quote = "";
+  else if (char === "\\" && state.quote !== "'") state.escaped = true;
+  else state.word += char;
+}
+
+// Lee caracteres sin comillas y detecta espacios, escapes y límites de palabra.
+function readCommandCharacter(state, char, args) {
+  if (char === "\\" ) state.escaped = true;
+  else if (char === "'" || char === "\"") {
+    state.quote = char;
+    state.started = true;
+  } else if (/\s/.test(char)) flushCommandWord(state, args);
+  else {
+    state.word += char;
+    state.started = true;
+  }
+}
+
+// Separa un comando escrito por el usuario sin invocar un intérprete de shell.
+function tokenizeCommand(command) {
+  const args = [];
+  const state = { word: "", quote: "", escaped: false, started: false };
+  for (const char of String(command)) {
+    if (state.escaped) {
+      state.word += char;
+      state.escaped = false;
+      state.started = true;
+    } else if (state.quote) readQuotedCharacter(state, char);
+    else readCommandCharacter(state, char, args);
+  }
+  if (state.quote) throw new Error("El comando --verify tiene comillas sin cerrar.");
+  if (state.escaped) state.word += "\\";
+  flushCommandWord(state, args);
+  if (!args.length) throw new Error("El comando --verify no puede estar vacío.");
+  return args;
+}
+
+// Ejecuta el verificador con argumentos separados y detecta cualquier fallo.
+function runVerify(rootDir, command) {
+  if (!command) return;
+  const [executable, ...args] = tokenizeCommand(command);
+  const result = spawnSync(executable, args, { cwd: rootDir, stdio: "inherit" });
+  if (result.error) throw new Error(`No se pudo ejecutar la verificación: ${result.error.message}`, { cause: result.error });
+  if (result.status !== 0) throw new Error(`La verificación falló con código ${result.status}.`);
+}
+
 // Escribe todos los cambios o vuelve a guardar los originales si algo falla.
 function writeWithRollback(rootDir, pending, originals, verify) {
   const written = [];
@@ -395,7 +452,7 @@ function writeWithRollback(rootDir, pending, originals, verify) {
       written.push(filename);
       fs.writeFileSync(filename, content, "utf8");
     }
-    if (verify) execSync(verify, { cwd: rootDir, stdio: "inherit" });
+    runVerify(rootDir, verify);
   } catch (error) {
     const failures = [];
     for (const filename of written.reverse()) {

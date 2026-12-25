@@ -1,4 +1,4 @@
-# Escarabajo 3.0
+# Escarabajo 3.1
 
 CLI de análisis estático para entender arquitectura, revisar riesgos y preparar contexto de código para asistentes de IA. No ejecuta el código analizado y bloquea archivos `.env` reales.
 
@@ -30,6 +30,8 @@ Sin argumentos se abre un menú guiado.
 | `escarabajo explicar <archivo>` | Radiografía del archivo en español, incluyendo complejidad y riesgos. |
 | `escarabajo audit` | Imports rotos, secretos, ciclos y alertas de calidad. |
 | `escarabajo doctor [--json]` | Puntaje de salud de 0 a 100. |
+| `escarabajo seguridad [--json]` | Auditoría SAST de SQL, XSS, ejecución dinámica, CORS, secretos, cookies y rutas. |
+| `escarabajo limpiar [--json]` | Reporte de módulos huérfanos, exports sin uso, funciones grandes y cuerpos duplicados; nunca borra archivos. |
 | `escarabajo arbol` | Árbol de archivos del proyecto. |
 | `escarabajo vigia` | Centinela de cambios con revisión agrupada a 400 ms. |
 
@@ -83,10 +85,14 @@ escarabajo aplicar cambio.json --verify "npm test"
 ```bash
 escarabajo doctor
 escarabajo doctor --json
+escarabajo seguridad
+escarabajo seguridad --json
+escarabajo limpiar
+escarabajo limpiar --json
 escarabajo vigia
 ```
 
-El informe JSON está pensado para integraciones automatizadas. El Centinela informa imports rotos, ciclos, secretos, funciones largas y complejidad alta al detectar cambios.
+El Doctor resume salud, hallazgos SAST y deuda técnica. El informe JSON está pensado para integraciones automatizadas. `limpiar` es de solo lectura: presenta rangos exactos y sugerencias, pero nunca elimina código. El Centinela informa imports rotos, ciclos, secretos, funciones largas y complejidad alta al detectar cambios.
 
 ## Desarrollo
 

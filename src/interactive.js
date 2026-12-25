@@ -6,6 +6,8 @@ import { spawn } from "node:child_process";
 const choices = [
   { value: "explicar", label: "Explorar y explicar archivo" },
   { value: "doctor", label: "Ver salud Doctor" },
+  { value: "seguridad", label: "Revisar seguridad SAST" },
+  { value: "limpiar", label: "Revisar deuda técnica segura" },
   { value: "pack", label: "Empaquetar para IA" },
   { value: "mapa", label: "Generar mapa visual" },
   { value: "vigia", label: "Modo Centinela" }
@@ -22,7 +24,7 @@ function runCommand(args) {
 
 // Pide la acción y, cuando corresponde, la ruta o la tarea que el usuario quiere explorar.
 export async function runInteractive() {
-  intro("Escarabajo v3.0 — ¿Qué quieres hacer?");
+  intro("Escarabajo v3.1 — ¿Qué quieres hacer?");
   const action = await select({ message: "Elige una acción", options: choices });
   if (isCancel(action)) return outro("Sesión cancelada.");
   const args = [action];
