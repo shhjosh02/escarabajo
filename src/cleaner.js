@@ -7,6 +7,7 @@ import generateModule from "@babel/generator";
 import traverseModule from "@babel/traverse";
 import pc from "picocolors";
 import { getFunctionName } from "./analyzer.js";
+import { applyLineSuppressions } from "./suppressions.js";
 
 const generate = generateModule.default ?? generateModule;
 const traverse = traverseModule.default ?? traverseModule;
@@ -19,11 +20,17 @@ function isExcluded(relPath) {
     (parts[0] === "src" && ENTRY_FILE.test(path.posix.basename(relPath)));
 }
 
+// Identifica módulos que cargan default por router o convención del framework.
+function isRoutedDefaultExport(relPath, exportName) {
+  if (exportName !== "default" || !/\.[jt]sx?$/i.test(relPath)) return false;
+  return /^(?:src\/pages|pages|app|src\/app)\//.test(relPath);
+}
+
 // Informa módulos de src que no tienen ningún importador dentro del proyecto.
 function findOrphanFiles(analysis) {
   const findings = [];
-  for (const [relPath] of analysis.codeFiles) {
-    if (!relPath.startsWith("src/") || isExcluded(relPath)) continue;
+  for (const [relPath, info] of analysis.codeFiles) {
+    if (!relPath.startsWith("src/") || isExcluded(relPath) || info.fileRole !== "production") continue;
     if (analysis.reverseDeps.get(relPath)?.length) continue;
     findings.push({
       rule: "ORPHAN_SOURCE_FILE", file: relPath, line: 1,
@@ -54,7 +61,9 @@ function hasInternalUsage(codeFiles, sourcePath, exportName) {
 function findUnusedExports(analysis) {
   const findings = [];
   for (const [relPath, info] of analysis.codeFiles) {
+    if (info.fileRole === "config") continue;
     for (const name of new Set(info.exports.map(exportKey))) {
+      if (isRoutedDefaultExport(relPath, name)) continue;
       if (hasInternalUsage(analysis.codeFiles, relPath, name)) continue;
       const symbol = info.symbols.find((item) => item.name === name);
       findings.push({
@@ -68,12 +77,13 @@ function findUnusedExports(analysis) {
   return findings;
 }
 
-// Propone una división concreta usando el rango exacto y el tipo de riesgo.
+// Prioriza la extracción usando métricas recogidas del AST de esta función.
 function functionFixHint(fn) {
-  if (fn.length > 60) {
-    return `Extrae validaciones de entrada de L${fn.line}-L${Math.min(fn.endLine, fn.line + 8)}, mueve el procesamiento principal a un helper y separa el armado de la salida; deja esta función como coordinadora menor de 60 líneas.`;
+  const metrics = fn.metrics ?? {};
+  if (metrics.jsx || metrics.hooks) {
+    return `Componente React con ${metrics.stateHooks ?? 0} useState, ${metrics.effectHooks ?? 0} useEffect y ${metrics.jsx ?? 0} nodos JSX; extrae primero ${metrics.effectHooks ? "los efectos" : "el bloque de renderizado más repetido"} a un hook o componente auxiliar.`;
   }
-  return `Extrae las ramas de decisión de L${fn.line}-L${fn.endLine} a helpers con nombres por responsabilidad y aplana condiciones anidadas con retornos tempranos; deja cada helper por debajo de complejidad 13.`;
+  return `Lógica con ${metrics.ifs ?? 0} if, ${metrics.switches ?? 0} casos switch, ${metrics.loops ?? 0} bucles (anidamiento máximo ${metrics.maxLoopDepth ?? 0}) y ${metrics.catches ?? 0} catch; extrae primero el bloque de control con más decisiones de L${fn.line}-L${fn.endLine}.`;
 }
 
 // Detecta funciones que superan el límite de tamaño o complejidad elegido.
@@ -81,6 +91,7 @@ function findLargeFunctions(analysis) {
   const findings = [];
   for (const [relPath, info] of analysis.codeFiles) {
     for (const fn of info.functions) {
+      if (fn.testCallback) continue;
       if (fn.length <= 60 && fn.complexity <= 12) continue;
       findings.push({
         rule: "OVERSIZED_FUNCTION", file: relPath, line: fn.line,
@@ -124,7 +135,8 @@ function functionBodies(file) {
 function findDuplicateBodies(analysis) {
   const groups = new Map();
   const sourceFiles = analysis.scan.files.filter((item) =>
-    item.isCode && item.relPath.startsWith("src/") && !isExcluded(item.relPath)
+    item.isCode && item.role === "production" &&
+    item.relPath.startsWith("src/") && !isExcluded(item.relPath)
   );
   for (const file of sourceFiles) {
     for (const body of functionBodies(file)) {
@@ -149,14 +161,19 @@ function findDuplicateBodies(analysis) {
 
 // Ejecuta todos los detectores y devuelve un reporte de solo lectura.
 export function analyzeCleanliness(analysis) {
-  const findings = [
+  const detected = [
     ...findOrphanFiles(analysis),
     ...findUnusedExports(analysis),
     ...findLargeFunctions(analysis),
     ...findDuplicateBodies(analysis)
-  ].sort((left, right) => left.file.localeCompare(right.file) || left.line - right.line);
+  ];
+  const suppressed = applyLineSuppressions(detected, analysis.scan.files);
+  const findings = suppressed.findings.sort((left, right) =>
+    left.file.localeCompare(right.file) || left.line - right.line
+  );
   return {
     findings,
+    ignoredCount: suppressed.ignoredCount,
     summary: {
       total: findings.length,
       orphanFiles: findings.filter((item) => item.rule === "ORPHAN_SOURCE_FILE").length,
@@ -170,12 +187,16 @@ export function analyzeCleanliness(analysis) {
 // Imprime un JSON integrable o un resumen claro sin borrar código.
 export function formatCleaning(report, json = false) {
   if (json) return JSON.stringify(report, null, 2);
-  if (!report.findings.length) return pc.green("Reporte limpio: no se detectó deuda limpiable. No se borró ningún archivo.");
+  if (!report.findings.length) {
+    const clean = pc.green("Reporte limpio: no se detectó deuda limpiable. No se borró ningún archivo.");
+    return report.ignoredCount ? `${clean}\nSupresiones explícitas: ${report.ignoredCount}` : clean;
+  }
   return [
     pc.bold(`Deuda técnica detectada (${report.summary.total}):`),
     ...report.findings.map((item) =>
       `${pc.yellow(item.rule)} ${pc.cyan(`${item.file}:${item.line}`)} — ${item.message}\n  Sugerencia: ${item.fixHint}`
     ),
+    ...(report.ignoredCount ? [`Supresiones explícitas: ${report.ignoredCount}`] : []),
     "Modo seguro: este comando solo informa; no elimina ni modifica código."
   ].join("\n");
 }

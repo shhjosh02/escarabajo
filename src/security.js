@@ -4,13 +4,18 @@ import path from "node:path";
 import { parse } from "@babel/parser";
 import traverseModule from "@babel/traverse";
 import pc from "picocolors";
+import { applyLineSuppressions } from "./suppressions.js";
 
 const traverse = traverseModule.default ?? traverseModule;
 const SEVERITY_ORDER = { CRITICAL: 0, HIGH: 1, MEDIUM: 2 };
 const WRITE_METHODS = new Set(["post", "put", "patch", "delete"]);
-const PUBLIC_ROUTE_PARTS = new Set(["login", "register", "health", "public"]);
+const PUBLIC_ROUTES = new Set([
+  "login", "register", "signup", "forgot-password", "reset-password",
+  "verify-code", "health", "webhook", "dni-lookup", "activate"
+]);
 const API_SECRET = /\b(?:sk-[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|ghp_[A-Za-z0-9]{20,})\b/;
 const JWT_VALUE = /^[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}$/;
+const AUTH_NAME = /(?:auth|session|protect|admin|jwt|verify)/i;
 
 // Devuelve el nombre de una propiedad tanto si usa punto como corchetes.
 function propertyName(node) {
@@ -153,7 +158,7 @@ function inspectSecretProperty(pathNode, file, add) {
 
 // Emite un hallazgo si el literal parece una credencial real y no un ejemplo.
 function inspectSecretValue(name, value, file, add) {
-  if (value?.type !== "StringLiteral") return;
+  if (file.role === "test" || value?.type !== "StringLiteral") return;
   const text = value.value;
   const sensitiveName = /(?:secret|token|password|api[_-]?key|jwt)/i.test(name);
   const looksLikeSecret = API_SECRET.test(text) || JWT_VALUE.test(text);
@@ -192,20 +197,62 @@ function isBackendFile(relPath) {
   return /(?:^|\/)(?:backend|server|api|routes?)(?:\/|\.|$)/i.test(relPath);
 }
 
-// Excluye endpoints públicos habituales para no marcar rutas de acceso básicas.
+// Excluye rutas públicas legítimas sin tratar una palabra aislada como excepción.
 function isPublicRoute(route) {
-  return String(route).split("/").some((part) => PUBLIC_ROUTE_PARTS.has(part.toLowerCase()));
+  const parts = String(route).toLowerCase().split("/").filter(Boolean)
+    .filter((part) => part !== "api" && !/^v\d+$/.test(part));
+  return parts.length === 1 && PUBLIC_ROUTES.has(parts[0]) ||
+    parts[0] === "webhooks";
 }
 
-// Detecta rutas POST/PUT/PATCH/DELETE con una sola función y sin middleware aparente.
-function inspectSensitiveRoute(node, file, add) {
+// Busca nombres de middleware de autenticación dentro de una expresión AST.
+function containsAuthName(node) {
+  if (!node || typeof node !== "object") return false;
+  if (node.type === "Identifier" && AUTH_NAME.test(node.name)) return true;
+  return Object.entries(node).some(([key, value]) => {
+    if (["loc", "start", "end", "leadingComments", "trailingComments"].includes(key)) return false;
+    return Array.isArray(value) ? value.some(containsAuthName) : containsAuthName(value);
+  });
+}
+
+// Recopila middleware de router.use/app.use y el prefijo que protegen.
+function collectAuthMiddleware(ast) {
+  const middleware = [];
+  traverse(ast, {
+    CallExpression(pathNode) {
+      const node = pathNode.node;
+      const callee = node.callee;
+      const receiver = callee.object?.name;
+      if (callee.type !== "MemberExpression" || propertyName(callee) !== "use" ||
+          !["app", "router"].includes(receiver) || !node.arguments.some(containsAuthName)) return;
+      const prefix = node.arguments.find((arg) => arg.type === "StringLiteral")?.value ?? "";
+      middleware.push({ receiver, start: node.start, prefix });
+    }
+  });
+  return middleware;
+}
+
+// Confirma que el middleware aparece antes y su prefijo incluye la ruta.
+function hasPriorAuthMiddleware(node, route, middleware) {
+  return middleware.some((item) => item.receiver === node.callee.object?.name &&
+    item.start < node.start && (!item.prefix || routeMatchesPrefix(route, item.prefix)));
+}
+
+function routeMatchesPrefix(route, prefix) {
+  const normalized = prefix.replace(/\/+$/, "");
+  return route === normalized || route.startsWith(`${normalized}/`);
+}
+
+// Detecta mutaciones sin middleware previo y fuera de rutas públicas.
+function inspectSensitiveRoute(node, file, add, middleware) {
   const callee = node.callee;
   const objectName = callee.object?.name ?? "";
   const method = propertyName(callee);
   const route = node.arguments[0]?.value;
   if (!isBackendFile(file.relPath) || !["app", "router"].includes(objectName) ||
       !WRITE_METHODS.has(method) || typeof route !== "string" ||
-      node.arguments.length !== 2 || isPublicRoute(route)) return;
+      node.arguments.length !== 2 || isPublicRoute(route) ||
+      hasPriorAuthMiddleware(node, route, middleware)) return;
   add(createFinding(
     "HIGH", "UNPROTECTED_MUTATION_ROUTE", file.relPath, node.loc?.start.line,
     `La ruta ${method.toUpperCase()} ${route} tiene un solo handler y no muestra middleware de autorización.`,
@@ -215,7 +262,7 @@ function inspectSensitiveRoute(node, file, add) {
 
 // === BLOQUE 4: Ensamblaje del escaneo y salida del comando ===
 // Reúne detectores de llamadas en un único recorrido AST.
-function callVisitors(file, add) {
+function callVisitors(file, add, middleware) {
   return {
     CallExpression(pathNode) {
       const node = pathNode.node;
@@ -223,7 +270,7 @@ function callVisitors(file, add) {
       inspectXssCall(node, file, add);
       inspectCommandCall(node, file, add);
       inspectCookie(node, file, add);
-      inspectSensitiveRoute(node, file, add);
+      inspectSensitiveRoute(node, file, add, middleware);
     },
     NewExpression(pathNode) { inspectCommandCall(pathNode.node, file, add); }
   };
@@ -238,8 +285,9 @@ function scanSecurityFile(file) {
       sourceType: "unambiguous",
       plugins: ["typescript", "jsx", "decorators-legacy", "classProperties", "topLevelAwait"]
     });
+    const middleware = collectAuthMiddleware(ast);
     traverse(ast, {
-      ...callVisitors(file, add),
+      ...callVisitors(file, add, middleware),
       AssignmentExpression(pathNode) {
         const left = pathNode.node.left;
         if (left.type !== "MemberExpression" || !["innerHTML", "outerHTML"].includes(propertyName(left))) return;
@@ -273,8 +321,11 @@ function scanSecurityFile(file) {
 
 // Analiza archivos JS/TS y ordena hallazgos por gravedad y ubicación.
 export function analyzeSecurity(analysis) {
-  const findings = analysis.scan.files.filter((file) => file.isCode)
+  const detected = analysis.scan.files.filter((file) => file.isCode)
     .flatMap(scanSecurityFile);
+  const suppressed = applyLineSuppressions(detected, analysis.scan.files);
+  const findings = suppressed.findings;
+  Object.defineProperty(findings, "ignoredCount", { value: suppressed.ignoredCount });
   return findings.sort((left, right) =>
     SEVERITY_ORDER[left.severity] - SEVERITY_ORDER[right.severity] ||
     left.file.localeCompare(right.file) || left.line - right.line
@@ -284,11 +335,16 @@ export function analyzeSecurity(analysis) {
 // Imprime JSON limpio o un resumen legible con recomendaciones.
 export function formatSecurity(findings, json = false) {
   if (json) return JSON.stringify(findings, null, 2);
-  if (!findings.length) return pc.green("Seguridad limpia: 0 hallazgos críticos, altos o medios.");
+  const ignored = findings.ignoredCount ?? 0;
+  if (!findings.length) {
+    const clean = pc.green("Seguridad limpia: 0 hallazgos críticos, altos o medios.");
+    return ignored ? `${clean}\nSupresiones explícitas: ${ignored}` : clean;
+  }
   return [
     pc.bold(`Hallazgos SAST (${findings.length}):`),
     ...findings.map((item) =>
       `${pc.red(`[${item.severity}]`)} ${pc.cyan(`${item.file}:${item.line}`)} ${item.rule} — ${item.message}\n  Corrección: ${item.fixHint}`
-    )
+    ),
+    ...(ignored ? [`Supresiones explícitas: ${ignored}`] : [])
   ].join("\n");
 }

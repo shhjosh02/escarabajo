@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import pc from "picocolors";
 import {
   buildFlowDiagram, buildMindmapDiagram, buildErDiagram, buildModuleDiagrams,
-  renderDiagramImage, buildHtmlViewer
+  renderDiagramImage, buildHtmlViewer, getScannedContent
 } from "./diagrams.js";
 
 // Obtiene el identificador de Git; un proyecto sin repositorio es un caso normal.
@@ -101,6 +101,55 @@ function contractDocument(analysis, commit, generatedAt) {
   ].join("\n");
 }
 
+// Obtiene las rutas HTTP que reciben solicitudes en este archivo.
+function routeTriggers(info) {
+  return info.routeDetails.map((route) => `${route.method} ${route.normalizedPath}`);
+}
+
+// Extrae los nombres de comandos de bot definidos en el contenido escaneado.
+function botTriggers(source) {
+  const triggers = [];
+  for (const match of source.matchAll(/\bbot\s*\.\s*command\s*\(\s*["'`]([^"'`]+)["'`]/g)) {
+    triggers.push(`bot.command ${match[1]}`);
+  }
+  return triggers;
+}
+
+// Marca módulos sin callers que inician una cadena de imports internos.
+function isImportEntry(analysis, info) {
+  const hasImporters = (analysis.reverseDeps.get(info.relPath) ?? []).length > 0;
+  let importsInternal = false;
+  for (const imported of info.imports) {
+    if (analysis.codeFiles.has(imported.to)) importsInternal = true;
+  }
+  return !hasImporters && importsInternal;
+}
+
+// Resume comandos, rutas HTTP y arranques que activan un archivo.
+function fileTriggers(analysis, info) {
+  const source = getScannedContent(analysis, info.relPath);
+  const triggers = [
+    ...(info.relPath.startsWith("bin/") ? ["CLI"] : []),
+    ...routeTriggers(info),
+    ...botTriggers(source)
+  ];
+  if (!triggers.length && /\b(?:createServer|listen)\s*\(/.test(source)) triggers.push("Servidor HTTP");
+  if (!triggers.length && isImportEntry(analysis, info)) triggers.push("Punto de entrada");
+  return [...new Set(triggers)];
+}
+
+// Prepara los tres datos del panel lateral sin incluir el contenido del archivo.
+function mapFileDetails(analysis) {
+  return [...analysis.codeFiles.values()].map((info) => ({
+    ...info,
+    callers: analysis.reverseDeps.get(info.relPath) ?? [],
+    triggers: fileTriggers(analysis, info),
+    internalImports: info.imports.map((item) => item.to),
+    externalDeps: [...info.externalDeps],
+    health: analysis.issues.some((item) => item.file === info.relPath) ? "Con alertas" : "Saludable"
+  }));
+}
+
 // Exporta el mapa completo y el visor HTML interactivo.
 export async function exportMapBundle(analysis, { renderImages = true } = {}) {
   const { rootDir, projectName } = analysis.scan;
@@ -113,10 +162,7 @@ export async function exportMapBundle(analysis, { renderImages = true } = {}) {
   const results = await Promise.all(tasks.map(async (task) => ({
     ...task, res: await saveVisual(task.base, task.code, renderImages)
   })));
-  const details = [...analysis.codeFiles.values()].map((info) => ({
-    ...info, callers: analysis.reverseDeps.get(info.relPath) ?? [],
-    health: analysis.issues.filter((item) => item.file === info.relPath).length ? "Con alertas" : "Saludable"
-  }));
+  const details = mapFileDetails(analysis);
   fs.writeFileSync(path.join(mapDir, "visor.html"), buildHtmlViewer(projectName, diagrams, { generatedAt, commitHash }, details));
   fs.writeFileSync(path.join(mapDir, "ARQUITECTURA.md"), `${architectureDocument(analysis, flow, commitHash, generatedAt)}\n`);
   fs.writeFileSync(path.join(mapDir, "CONTRATOS.md"), `${contractDocument(analysis, commitHash, generatedAt)}\n`);
@@ -143,29 +189,93 @@ export function exportImpactReport(analysis, target) {
   return { outPath, info, callers };
 }
 
-// Calcula una nota de salud reproducible y lista las razones que la reducen.
-function buildDoctorReport(analysis, securityFindings, cleanerReport) {
-  let score = 100;
-  const findings = analysis.issues.map((item) => ({ ...item }));
-  for (const issue of findings) {
-    if (/secreto/i.test(issue.msg)) score -= 25;
-    else if (/circular|ciclo/i.test(issue.msg)) score -= 20;
-    else if (issue.severity === "error") score -= 15;
-    else if (/función muy larga/i.test(issue.msg)) score -= 3;
-    else if (/complejidad alta/i.test(issue.msg)) score -= 4;
-    else score -= 2;
+// Cuenta líneas de código no vacías y omite comentarios completos.
+function countCodeLines(content) {
+  let blockComment = false;
+  let count = 0;
+  for (const raw of content.split(/\r?\n/)) {
+    let line = raw.trim();
+    if (blockComment) {
+      const end = line.indexOf("*/");
+      if (end < 0) continue;
+      line = line.slice(end + 2).trim();
+      blockComment = false;
+    }
+    if (line.startsWith("/*")) {
+      const end = line.indexOf("*/", 2);
+      if (end < 0) blockComment = true;
+      line = line.slice(end < 0 ? line.length : end + 2).trim();
+    }
+    if (line && !line.startsWith("//") && !line.startsWith("*")) count += 1;
   }
+  return count;
+}
+
+// Calcula el volumen de código real del que depende la densidad de penalizaciones.
+function countProductionLines(analysis) {
+  return analysis.scan.files.filter((file) => file.isCode && file.role === "production")
+    .reduce((total, file) => total + countCodeLines(file.content), 0);
+}
+
+// Convierte hallazgos en una penalización normalizada por cada mil líneas.
+function densityPenalty(weight, productionLines) {
+  return weight * 1000 / Math.max(500, productionLines);
+}
+
+// Evita que una sola dimensión reste más puntos que su bloque asignado.
+function scoreBlock(maximum, penalty) {
+  return Math.max(0, maximum - Math.min(maximum, penalty));
+}
+
+// Calcula una nota equilibrada y separa hallazgos de producción de tests/configuración.
+function buildDoctorReport(analysis, securityFindings, cleanerReport) {
+  const findings = analysis.issues.map((item) => ({ ...item }));
+  const roles = new Map(analysis.scan.files.map((file) => [file.relPath, file.role]));
+  const prod = (item) => roles.get(item.file) === "production";
+  const productionLines = countProductionLines(analysis);
   const security = {
     total: securityFindings.length,
     critical: securityFindings.filter((item) => item.severity === "CRITICAL").length,
     high: securityFindings.filter((item) => item.severity === "HIGH").length,
     medium: securityFindings.filter((item) => item.severity === "MEDIUM").length
   };
-  score -= security.critical * 20 + security.high * 10 + security.medium * 3;
+  const productionSecurity = securityFindings.filter(prod);
+  const securityPenalty = productionSecurity.reduce((sum, item) =>
+    sum + ({ CRITICAL: 25, HIGH: 10, MEDIUM: 3 }[item.severity] ?? 0), 0);
+  const architectureWeight = findings.filter((item) =>
+    prod(item) && !/secreto/i.test(item.msg) &&
+    (item.severity === "error" || /circular|ciclo/i.test(item.msg))
+  ).length * 5;
+  const complexityWeight = findings.reduce((sum, item) => {
+    if (!prod(item)) return sum;
+    if (/función muy larga/i.test(item.msg)) return sum + 2;
+    if (/complejidad alta/i.test(item.msg)) return sum + 3;
+    return sum;
+  }, architectureWeight);
+  const cleanerWeight = (cleanerReport?.findings ?? []).filter(prod).reduce((sum, item) =>
+    sum + ({ ORPHAN_SOURCE_FILE: 2, UNUSED_INTERNAL_EXPORT: 1, DUPLICATE_FUNCTION_BODY: 1.5 }[item.rule] ?? 0), 0);
+  const auditWeight = findings.filter((item) =>
+    prod(item) && item.severity === "warn" &&
+    !/función muy larga|complejidad alta/i.test(item.msg)
+  ).length;
+  const hygieneWeight = cleanerWeight + auditWeight;
+  const complexityPenalty = densityPenalty(complexityWeight, productionLines);
+  const hygienePenalty = densityPenalty(hygieneWeight, productionLines);
+  const blocks = {
+    security: { maximum: 50, penalty: securityPenalty, score: scoreBlock(50, securityPenalty) },
+    complexity: { maximum: 30, penalty: complexityPenalty, score: scoreBlock(30, complexityPenalty) },
+    hygiene: { maximum: 20, penalty: hygienePenalty, score: scoreBlock(20, hygienePenalty) }
+  };
+  const score = Math.round(blocks.security.score + blocks.complexity.score + blocks.hygiene.score);
   return {
-    score: Math.max(0, score),
+    score,
     status: score >= 85 ? "saludable" : score >= 60 ? "atención" : "riesgo",
-    findings, security, cleaner: cleanerReport?.summary ?? { total: 0 }
+    findings, security, cleaner: cleanerReport?.summary ?? { total: 0 },
+    blocks, productionLines,
+    densityPerK: Math.round((findings.filter(prod).length +
+      (cleanerReport?.findings ?? []).filter(prod).length) * 1000 / Math.max(500, productionLines) * 100) / 100,
+    ignoredExplicitly: (analysis.ignoredCount ?? 0) +
+      (securityFindings.ignoredCount ?? 0) + (cleanerReport?.ignoredCount ?? 0)
   };
 }
 
@@ -175,9 +285,11 @@ export function formatDoctor(analysis, json = false, securityFindings = [], clea
   if (json) return JSON.stringify(report, null, 2);
   const color = report.score >= 85 ? pc.green : report.score >= 60 ? pc.yellow : pc.red;
   return `${color(`Salud Escarabajo: ${report.score}/100 (${report.status})`)}\n` +
+    `Bloques: Seguridad ${report.blocks.security.score}/50, Complejidad y Arquitectura ${report.blocks.complexity.score}/30, Higiene y Deuda Técnica ${report.blocks.hygiene.score}/20\n` +
     `Hallazgos de análisis: ${report.findings.length}\n` +
     `Seguridad: ${report.security.total} (${report.security.critical} críticos, ${report.security.high} altos)\n` +
-    `Deuda técnica: ${report.cleaner.total}`;
+    `Deuda técnica: ${report.cleaner.total}\n` +
+    `Supresiones explícitas: ${report.ignoredExplicitly}`;
 }
 
 // Presenta hallazgos de auditoría con ubicación y nivel en la terminal.
